@@ -9,6 +9,7 @@ urlpatterns = [
     path("profile/edit/", views.EmployeeSelfServiceProfileView.as_view(), name="employee-self-service-profile"),
     path("create/", views.EmployeeCreateView.as_view(), name="employee-create"),
     path("<int:pk>/deactivate/", views.EmployeeDeactivateView.as_view(), name="employee-deactivate"),
+    path("<int:pk>/delete-permanently/", views.EmployeePermanentDeleteView.as_view(), name="employee-delete-permanently"),
     path("<int:pk>/", views.EmployeeDetailView.as_view(), name="employee-detail"),
     path("<int:pk>/edit/", views.EmployeeUpdateView.as_view(), name="employee-update"),
     path("certifications/<int:pk>/download/", views.EmployeeCertificationDownloadView.as_view(), name="certification-download"),

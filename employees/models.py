@@ -550,6 +550,19 @@ class UserEmployeeLink(models.Model):
         return f"{self.user} → {self.employee}"
 
 
+class EmployeeFileCleanup(models.Model):
+    """A committed cleanup task for one file formerly owned by a deleted employee."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        REMOVED = "removed", "Removed or already absent"
+        RETAINED = "retained", "Retained for safety"
+
+    name = models.CharField(max_length=255)
+    fingerprint = models.JSONField(default=list)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+
+
 def get_linked_employee(user):
     """Resolve the Employee linked to this User via UserEmployeeLink.
 

@@ -1,0 +1,73 @@
+{% extends "adminlte/page.html" %}
+
+{% block page_title %}Delete employee permanently{% endblock %}
+
+{% block content %}
+<section class="card border-0 shadow-sm">
+    <div class="card-body">
+        <h1 class="h4">Delete employee permanently</h1>
+        <p><strong>{{ employee.employee_id }}</strong> · {{ employee.full_name }}</p>
+        <p class="alert alert-danger">This permanently removes this employee and their owned operational history. Attendance and request reports, totals, and exports generated after deletion will omit those records. Previously exported copies remain outside this operation.</p>
+        {% if error %}<p class="alert alert-danger" role="alert">{{ error }}</p>{% endif %}
+        {% if preview.blockers %}
+            <div class="alert alert-warning">
+                <p>Deletion is blocked. All records will remain intact.</p>
+                <ul class="mb-0">{% for blocker in preview.blockers %}<li>{{ blocker }}</li>{% endfor %}</ul>
+            </div>
+        {% endif %}
+
+        <table class="table table-sm">
+            <caption class="caption-top">Records permanently deleted if confirmed</caption>
+            <thead><tr><th scope="col">Record</th><th scope="col">Count</th></tr></thead>
+            <tbody>
+            {% for label, count in preview.rows %}
+                <tr><th scope="row">{{ label }}</th><td>{{ count }}</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+
+        <h2 class="h5">Records retained</h2>
+        <p>Other employees and their history, actor and reviewer references, past audit entries, and shared configuration remain. This includes offices, departments, positions, institutions, shifts, holidays, policies, devices, leave types, groups, and permissions.</p>
+        <p>Removing a specifically targeted assignment removes only its shift targeting link. The shift’s targeting mode and its other targets remain.</p>
+        {% if preview.detach_rows %}
+            <p>These records remain with the listed contextual links cleared.</p>
+            <ul>{% for label, count in preview.detach_rows %}<li>{{ label }} ({{ count }})</li>{% endfor %}</ul>
+        {% endif %}
+
+        <h2 class="h5">Login accounts retained</h2>
+        {% if preview.accounts %}
+            <ul>
+            {% for account in preview.accounts %}
+                <li>{{ account.name }} ({{ account.links }}{% if account.superuser %}, superuser{% endif %}{% if account.acting %}, acting administrator{% endif %}). Other associated employee profiles: {{ account.other_profiles }}.</li>
+            {% endfor %}
+            </ul>
+            <p>Accounts keep their credentials, roles, and references on other records. Removing an authoritative association ends access to this employee’s self-service and mobile profile. A legacy reference alone grants no employee profile access.</p>
+        {% else %}
+            <p>There are no linked accounts.</p>
+        {% endif %}
+
+        <h2 class="h5">Uploaded files</h2>
+        <p>Queued for removal after a successful database commit and a fresh storage reference check: {{ preview.files|length }}. Unsuccessful cleanup stays pending for an operator to retry.</p>
+        {% if preview.retained_files %}
+            <ul>{% for explanation, count in preview.retained_files.items %}<li>{{ explanation }} ({{ count }})</li>{% endfor %}</ul>
+        {% endif %}
+
+        {% if not preview.blockers %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="preview_token" value="{{ preview.token }}">
+                <label for="employee-id" class="form-label">Type the exact Employee ID to confirm</label>
+                <input id="employee-id" name="employee_id" class="form-control mb-3" autocomplete="off" required>
+                <div class="form-check mb-3">
+                    <input id="acknowledge-history" name="acknowledge_history" type="checkbox" value="yes" class="form-check-input" required>
+                    <label for="acknowledge-history" class="form-check-label">I understand that this employee’s attendance and request history will also be permanently deleted.</label>
+                </div>
+                <button class="btn btn-danger" type="submit">Delete permanently</button>
+                <a class="btn btn-outline-secondary" href="{% url 'employees:employee-list' %}">Cancel</a>
+            </form>
+        {% else %}
+            <a class="btn btn-outline-secondary" href="{% url 'employees:employee-list' %}">Back to Employee List</a>
+        {% endif %}
+    </div>
+</section>
+{% endblock %}

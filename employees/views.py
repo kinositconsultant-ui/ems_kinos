@@ -4,15 +4,20 @@ import logging
 
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
-from django.core.exceptions import PermissionDenied
-from django.db import transaction
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import DatabaseError, transaction
 from django.db.models import Prefetch, Q
+from django.db.models.deletion import ProtectedError, RestrictedError
 from django.http import FileResponse, Http404, HttpResponseRedirect
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse, reverse_lazy
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.utils.http import urlencode
+from django.utils.decorators import method_decorator
 from django.views import View
+from django.views.decorators.cache import never_cache
+from django.views.decorators.csrf import csrf_protect
 from django.views.generic import CreateView, DetailView, ListView, UpdateView
 
 from audittrail.models import AuditLog
@@ -29,8 +34,11 @@ from .models import (
     Employee,
     EmployeeAssignment,
     EmployeeCertification,
+    EmployeeFileCleanup,
     get_linked_employee,
 )
+from .services.deletion_files import queue_file_cleanup
+from .services.permanent_deletion import can_delete_employee, deletion_preview, execute_plan
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +352,7 @@ class EmployeeListView(EmployeeAccessMixin, ListView):
                 if key != "page" and key not in removed_names
             }),
             can_add=self.request.user.has_perm("employees.add_employee"),
+            can_delete_permanently=can_delete_employee(self.request.user),
             can_deactivate=(
                 self.request.user.is_superuser
                 and self.request.user.has_perm("employees.change_employee")
@@ -829,6 +838,96 @@ class EmployeeDeactivateView(EmployeeAccessMixin, View):
 
     def get_success_url(self):
         return reverse("employees:employee-detail", args=[self.object.pk])
+
+
+@method_decorator([never_cache, csrf_protect], name="dispatch")
+class EmployeePermanentDeleteView(View):
+    def dispatch(self, request, *args, **kwargs):
+        if not can_delete_employee(request.user):
+            raise PermissionDenied
+        return super().dispatch(request, *args, **kwargs)
+
+    def render_preview(self, request, employee, preview, *, error="", status=200):
+        return render(request, "employees/employee_permanent_delete.html", {
+            "employee": employee,
+            "preview": preview,
+            "error": error,
+        }, status=status)
+
+    def get(self, request, pk):
+        employee = get_object_or_404(Employee, pk=pk)
+        return self.render_preview(request, employee, deletion_preview(employee, request.user))
+
+    def post(self, request, pk):
+        try:
+            with transaction.atomic():
+                employee = get_object_or_404(Employee.objects.select_for_update(), pk=pk)
+                preview = deletion_preview(employee, request.user, lock=True)
+                if not constant_time_compare(request.POST.get("preview_token", ""), preview["token"]):
+                    error = "The deletion impact changed or the confirmation is missing. Review this preview before submitting again."
+                    status = 409
+                elif preview["blockers"]:
+                    error = "The dependencies shown below prevent permanent deletion."
+                    status = 409
+                elif request.POST.get("employee_id") != employee.employee_id:
+                    error = "Type the exact Employee ID shown above."
+                    status = 400
+                elif request.POST.get("acknowledge_history") != "yes":
+                    error = "Acknowledge the permanent removal of attendance and request history."
+                    status = 400
+                else:
+                    employee_id = employee.employee_id
+                    deleted = execute_plan(preview)
+                    tasks = queue_file_cleanup(preview["files"])
+                    log_action(
+                        actor_user=request.user,
+                        action=AuditLog.Action.DELETE,
+                        entity_type="Employee",
+                        object_id=pk,
+                        before_data={"employee_id": employee_id},
+                        after_data={
+                            "deleted": list(deleted.items()),
+                            "references_cleared": sum(count for _, count in preview["detach_rows"]),
+                            "accounts_retained": len(preview["accounts"]),
+                            "uploads_queued": len(tasks),
+                        },
+                        reason="Employee and explicitly owned operational records permanently deleted.",
+                    )
+                    error = ""
+            if not error:
+                messages.success(request, f"Employee {employee_id} and their owned records were permanently deleted.")
+                if tasks:
+                    self.report_file_cleanup(request, tasks)
+                for explanation, count in preview["retained_files"].items():
+                    messages.info(request, f"Uploads ({explanation}): {count}.")
+                return redirect("employees:employee-list")
+            return self.render_preview(request, employee, preview, error=error, status=status)
+        except (ProtectedError, RestrictedError):
+            error = "A dependency now blocks deletion. Review the updated preview."
+            status = 409
+        except (DatabaseError, ValidationError):
+            logger.warning("Permanent employee deletion failed for employee row %s", pk)
+            error = "Permanent deletion could not be completed. Review the current preview before retrying."
+            status = 503
+
+        employee = get_object_or_404(Employee, pk=pk)
+        preview = deletion_preview(employee, request.user)
+        return self.render_preview(request, employee, preview, error=error, status=status)
+
+    def report_file_cleanup(self, request, tasks):
+        try:
+            statuses = list(EmployeeFileCleanup.objects.filter(pk__in=tasks).values_list("status", flat=True))
+        except DatabaseError:
+            statuses = []
+        removed = statuses.count(EmployeeFileCleanup.Status.REMOVED)
+        retained = statuses.count(EmployeeFileCleanup.Status.RETAINED)
+        pending = len(tasks) - removed - retained
+        if removed:
+            messages.info(request, f"Uploads removed or already absent: {removed}.")
+        if retained:
+            messages.warning(request, f"Uploads retained for safety after rechecking: {retained}.")
+        if pending:
+            messages.warning(request, f"Upload cleanup pending or unverified: {pending}. An operator can retry it.")
 
 
 class AssignmentListView(EmployeeAccessMixin, ListView):

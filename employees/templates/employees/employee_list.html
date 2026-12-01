@@ -61,6 +61,9 @@
                                         {% if can_deactivate and row.employee.employment_status == "active" %}
                                             <a class="btn btn-sm btn-outline-danger" href="{{ row.deactivate_url }}"><i class="bi bi-person-x me-1" aria-hidden="true"></i>Deactivate</a>
                                         {% endif %}
+                                        {% if can_delete_permanently %}
+                                            <a class="btn btn-sm btn-outline-danger" href="{% url 'employees:employee-delete-permanently' row.employee.pk %}">Delete permanently</a>
+                                        {% endif %}
                                     </td>
                                 </tr>
                             {% endfor %}
