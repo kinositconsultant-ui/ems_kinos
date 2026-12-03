@@ -8,6 +8,7 @@ from unittest.mock import patch
 from django.test import Client, RequestFactory, SimpleTestCase, TestCase
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
+from django.utils import timezone
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
@@ -270,6 +271,165 @@ class MobilePersistenceTests(KioskFixtureMixin, TestCase):
         super().setUp()
         UserEmployeeLink.objects.create(user=self.user, employee=self.employee)
 
+    def post_verification(self, *, result=None, error=None, employee_id=None):
+        with patch("attendance.views.verify_attendance_frame", return_value=result, side_effect=error):
+            return self.client.post(reverse("attendance:mobile-verify"), {
+                "image": self._encoded_image(),
+                "latitude": "-8.556",
+                "longitude": "125.560",
+                "employee_id": employee_id or self.employee.pk,
+            })
+
+    def test_failed_attempts_keep_actor_and_employee_separate_from_biometrics(self):
+        from attendance.services.face_engine import FaceEngineError
+        from employees.models import Employee
+
+        other = Employee.objects.create(employee_id="OTHER", full_name="Other Employee")
+        second = get_user_model().objects.create_user(username="second-mobile-account")
+        UserEmployeeLink.objects.create(user=second, employee=self.employee)
+        second.user_permissions.add(Permission.objects.get(codename="use_mobile_face_attendance"))
+        cases = [
+            ("not_matched", "not_checked", "Below threshold", self.user, 422),
+            ("ambiguous", "passed", "Ambiguous face", second, 422),
+            ("matched", "failed", "PAD failed", second, 422),
+            ("matched", "inconclusive", "PAD inconclusive", self.user, 422),
+            ("error", "not_checked", "Engine unavailable", self.user, 503),
+        ]
+        for match, live, reason, actor, status in cases:
+            with self.subTest(match=match, live=live):
+                self.client.force_login(actor)
+                response = self.post_verification(
+                    result={
+                        "match_result": match,
+                        "liveness_result": live,
+                        "failure_reason": reason,
+                        "liveness_failure_reason": reason,
+                        "employee_id": self.employee.pk if match == "matched" else other.pk,
+                    },
+                    error=FaceEngineError(reason) if match == "error" else None,
+                    employee_id=other.pk,
+                )
+                self.assertEqual(response.status_code, status)
+                log = FaceVerificationLog.objects.get(failure_reason=reason)
+                self.assertEqual(log.attempted_employee, self.employee)
+                self.assertEqual(log.actor_account, actor)
+                self.assertEqual(log.attempt_office, self.office)
+                self.assertEqual(log.match_result, match)
+                self.assertEqual(log.liveness_result, live)
+                self.assertEqual(log.employee, self.employee if match == "matched" else None)
+                self.assertIsNone(log.schedule_id)
+        UserEmployeeLink.objects.filter(user=second).update(employee=other)
+        self.assertEqual(FaceVerificationLog.objects.get(failure_reason="Ambiguous face").attempted_employee, self.employee)
+        self.assertFalse(AttendanceRecord.objects.exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
+
+    def test_different_recognized_employee_is_a_rejection_with_both_identities(self):
+        from employees.models import Employee
+
+        other = Employee.objects.create(employee_id="OTHER", full_name="Other Employee")
+        response = self.post_verification(result={
+            "employee_id": other.pk, "match_result": "matched", "liveness_result": "passed",
+        })
+        self.assertEqual(response.status_code, 409)
+        log = FaceVerificationLog.objects.get()
+        self.assertEqual(log.employee, other)
+        self.assertEqual(log.attempted_employee, self.employee)
+        self.assertEqual(log.actor_account, self.user)
+        self.assertEqual(log.match_result, "matched")
+        self.assertEqual(log.liveness_result, "passed")
+        exceptions = self.client.get(reverse("attendance:exceptions"), {"employee": self.employee.pk})
+        self.assertContains(exceptions, "Employee (signed-in account)")
+        self.assertContains(exceptions, self.employee.employee_id)
+        self.assertEqual(list(exceptions.context["failed_verifications"]), [log])
+        detail = self.client.get(reverse("attendance:verification-detail", args=[log.pk]))
+        self.assertContains(detail, "Biometrically matched employee")
+        self.assertContains(detail, other.full_name)
+        self.assertFalse(AttendanceRecord.objects.exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
+
+    def test_unscheduled_exception_scope_filters_and_details(self):
+        from core.permissions import STAFF_HR_GROUP, XEFE_GROUP
+        from employees.models import Employee
+        from organization.models import Department, Office
+
+        foreign_office = Office.objects.create(office_code="OTHER", office_name="Other branch")
+        foreign_department = Department.objects.create(
+            office=foreign_office, department_code="FOREIGN", department_name="Other department",
+        )
+        department = Department.objects.create(
+            office=self.office, department_code="LOCAL", department_name="Local department",
+        )
+        self.position.department = department
+        self.position.is_management = True
+        self.position.save(update_fields=["department", "is_management"])
+        other = Employee.objects.create(employee_id="OTHER", full_name="Other Employee")
+        self.assertEqual(self.post_verification(result={
+            "employee_id": other.pk, "match_result": "matched", "liveness_result": "passed",
+        }).status_code, 409)
+        own = FaceVerificationLog.objects.get()
+        self.assertEqual(own.attempt_department, department)
+        foreign = FaceVerificationLog.objects.create(
+            employee=self.employee, attempted_employee=other, attempt_office=foreign_office,
+            attempt_department=foreign_department, match_result="matched", liveness_result="passed",
+            event_type="other", failure_reason="Different employee", occurred_at=timezone.now(),
+        )
+        legacy = FaceVerificationLog.objects.create(
+            match_result="not_matched", event_type="other", occurred_at=timezone.now(),
+        )
+        kiosk = FaceVerificationLog.objects.create(
+            device=self.device, match_result="not_matched", event_type="other", occurred_at=timezone.now(),
+        )
+        exceptions_url = reverse("attendance:exceptions")
+        history_url = reverse("attendance:verification-list")
+        self.assertContains(self.client.get(exceptions_url), "Unidentified")
+        self.assertIsNone(legacy.attempted_employee_id)
+        self.assertIsNone(legacy.actor_account_id)
+
+        reader = get_user_model().objects.create_user(username="exception-reader")
+        UserEmployeeLink.objects.create(user=reader, employee=self.employee)
+        reader.user_permissions.add(*Permission.objects.filter(
+            content_type__app_label="attendance",
+            codename__in=["view_faceverificationlog", "view_attendance_exceptions"],
+        ))
+        for group_name, expected_history in (("employees", [own]), (STAFF_HR_GROUP, [kiosk, own])):
+            with self.subTest(role=group_name):
+                reader.groups.set([Group.objects.get_or_create(name=group_name)[0]])
+                self.client.force_login(reader)
+                history = self.client.get(history_url)
+                self.assertEqual(list(history.context["items"]), expected_history)
+                self.assertEqual(history.context["paginator"].count, len(expected_history))
+                for log in (foreign, legacy):
+                    self.assertEqual(self.client.get(reverse("attendance:verification-detail", args=[log.pk])).status_code, 404)
+                detail = self.client.get(reverse("attendance:verification-detail", args=[own.pk]))
+                self.assertContains(detail, "Different employee")
+                self.assertNotContains(detail, other.full_name)
+        filtered = self.client.get(exceptions_url, {"department": department.pk, "employee": self.employee.pk})
+        self.assertEqual(list(filtered.context["failed_verifications"]), [own])
+        self.assertEqual([row["id"] for row in filtered.context["department_choices"]], [department.pk])
+        self.assertEqual([row["id"] for row in filtered.context["employee_choices"]], [self.employee.pk])
+        self.assertContains(self.client.get(exceptions_url), "Unidentified")
+        self.assertEqual(list(self.client.get(exceptions_url, {"employee": other.pk}).context["failed_verifications"]), [])
+        other_local_department = Department.objects.create(
+            office=self.office, department_code="LOCAL2", department_name="Other local department",
+        )
+        other_local = FaceVerificationLog.objects.create(
+            attempted_employee=other, attempt_office=self.office, attempt_department=other_local_department,
+            match_result="not_matched", event_type="other", occurred_at=timezone.now(),
+        )
+        reader.groups.set([Group.objects.get_or_create(name=XEFE_GROUP)[0]])
+        self.assertEqual(list(self.client.get(history_url).context["items"]), [own])
+        self.assertEqual(
+            self.client.get(reverse("attendance:verification-detail", args=[other_local.pk])).status_code, 404,
+        )
+        reader.is_staff = True
+        reader.save(update_fields=["is_staff"])
+        reader.groups.set([Group.objects.get(name=STAFF_HR_GROUP)])
+        admin_list = self.client.get(reverse("admin:attendance_faceverificationlog_changelist"))
+        self.assertEqual(set(admin_list.context["cl"].result_list), {own, kiosk, other_local})
+        admin_detail = self.client.get(reverse("admin:attendance_faceverificationlog_change", args=[own.pk]))
+        self.assertContains(admin_detail, "Different employee")
+        self.assertNotContains(admin_detail, other.full_name)
+
     def test_mobile_check_in_persists_event_record_and_verification(self):
         with patch(
             "attendance.views.verify_attendance_frame",
@@ -299,6 +459,8 @@ class MobilePersistenceTests(KioskFixtureMixin, TestCase):
         record = AttendanceRecord.objects.get(schedule=self.schedule)
         event = AttendanceEvent.objects.get(attendance_record=record)
         self.assertIsNone(verification.device)
+        self.assertEqual(verification.attempted_employee, self.employee)
+        self.assertEqual(verification.actor_account, self.user)
         self.assertEqual(event.event_type, AttendanceEvent.EventType.CHECK_IN)
         self.assertEqual(event.verification_log_id, verification.pk)
         self.assertEqual(event.latitude, Decimal("-8.556124"))

@@ -57,7 +57,7 @@
             <section class="card border-0 shadow-sm">
                 <div class="card-header bg-transparent">
                     <h2 class="h5 mb-0">Verification logs (failed or inconclusive)</h2>
-                    <p class="text-body-secondary small mb-0">Face verification logs with a non-matched match result or a failed/inconclusive liveness result. No attendance record is created for these logs.</p>
+                    <p class="text-body-secondary small mb-0">Face verification failures and rejected attendance attempts.</p>
                 </div>
                 <div class="card-body">
                     {% if failed_verifications %}
@@ -65,7 +65,8 @@
                             <table class="table table-hover align-middle">
                                 <thead>
                                     <tr>
-                                        <th>Employee</th>
+                                        <th>Employee (signed-in account)</th>
+                                        <th>Other verification subject</th>
                                         <th>Device</th>
                                         <th>Match</th>
                                         <th>Liveness</th>
@@ -77,8 +78,9 @@
                                 <tbody>
                                     {% for log in failed_verifications %}
                                     <tr>
-                                        <td>{{ log.employee|default:"Unidentified" }}</td>
-                                        <td>{{ log.device }}</td>
+                                        <td>{{ log.attempted_employee|default:"—" }}</td>
+                                        <td>{{ log.legacy_verification_subject|default:"—" }}</td>
+                                        <td>{{ log.device|default:"—" }}</td>
                                         <td>{{ log.get_match_result_display }}</td>
                                         <td>{{ log.get_liveness_result_display }}</td>
                                         <td>{{ log.failure_reason|default:"&mdash;" }}</td>

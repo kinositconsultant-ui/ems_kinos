@@ -26,7 +26,7 @@ from django.contrib.auth.views import redirect_to_login
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import DatabaseError, IntegrityError, transaction
-from django.db.models import Count, F, Prefetch, Q, Sum
+from django.db.models import Count, Exists, F, OuterRef, Prefetch, Q, Sum
 from django.db.models.deletion import ProtectedError
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -181,38 +181,38 @@ class ModelListView(AttendanceAccessMixin, ListView):
             resolve_employee_assignment,
         )
 
-        hr_office = resolve_branch_hr_office(self.request.user) if is_branch_hr_user(self.request.user) else None
-        if is_branch_hr_user(self.request.user) and hr_office is None:
+        # Verification history scopes both account attribution and biometric results.
+        branch_hr = self.model is not FaceVerificationLog and is_branch_hr_user(self.request.user)
+        employee_only = self.model is not FaceVerificationLog and is_employee_group_user(self.request.user)
+        hr_office = resolve_branch_hr_office(self.request.user) if branch_hr else None
+        if branch_hr and hr_office is None:
             return self.model.objects.none()
         employee_assignment = (
             resolve_employee_assignment(self.request.user)
-            if is_employee_group_user(self.request.user)
+            if employee_only
             else None
         )
-        if is_employee_group_user(self.request.user) and employee_assignment is None:
+        if employee_only and employee_assignment is None:
             return self.model.objects.none()
 
         queryset = super().get_queryset()
         query = self.request.GET.get("q", "").strip()
         if query and self.search_fields:
-            search = Q()
-            for field in self.search_fields:
-                search |= Q(**{f"{field}__icontains": query})
-            queryset = queryset.filter(search)
+            queryset = queryset.filter(self.get_search_query(query))
         for name, lookup, _label, _choices in self.filters:
-            if is_employee_group_user(self.request.user) and name in {
+            if employee_only and name in {
                 "office_id", "department_id", "employee_id",
             }:
                 continue
             if self.model.__name__ == "Holiday" and name == "office_id":
                 continue
-            if is_branch_hr_user(self.request.user) and name == "office_id":
+            if branch_hr and name == "office_id":
                 # Never trust supplied office id; force branch HR office.
                 queryset = queryset.filter(**{lookup: hr_office.pk})
                 continue
             value = self.request.GET.get(name, "")
             if value:
-                if is_branch_hr_user(self.request.user):
+                if branch_hr:
                     from employees.models import Employee
                     from organization.models import Department, Position
                     from attendance.models import Shift
@@ -234,7 +234,7 @@ class ModelListView(AttendanceAccessMixin, ListView):
                         continue
                 queryset = queryset.filter(**{lookup: value})
         # Direct office scoping for models that own an office.
-        if is_branch_hr_user(self.request.user) and hr_office is not None:
+        if branch_hr and hr_office is not None:
             model_fields = {f.name for f in self.model._meta.fields}
             if "office" in model_fields and not any(f[0] == "office_id" for f in self.filters):
                 queryset = queryset.filter(office=hr_office)
@@ -245,10 +245,7 @@ class ModelListView(AttendanceAccessMixin, ListView):
         if end and "end_date" in self.date_filter_fields:
             queryset = queryset.filter(**{f"{self.date_filter_fields['end_date']}__lte": end})
         # Model-specific branch scoping for branch HR (Staff HR / legacy HR Office).
-        from core.permissions import is_branch_hr_user, resolve_branch_hr_office
-
-        if is_branch_hr_user(self.request.user):
-            hr_office = resolve_branch_hr_office(self.request.user)
+        if branch_hr:
             if hr_office is not None:
                 model_name = self.model.__name__
                 if model_name == "EmployeeSchedule":
@@ -259,13 +256,12 @@ class ModelListView(AttendanceAccessMixin, ListView):
                     queryset = queryset.filter(attendance_record__schedule__employee_assignment__position__office=hr_office)
                 elif model_name == "Holiday":
                     queryset = queryset.filter(Q(office=hr_office) | Q(office__isnull=True))
-                elif model_name in {"FaceTemplate", "FaceVerificationLog"}:
-                    employee_lookup = "employee" if model_name == "FaceTemplate" else "employee"
+                elif model_name == "FaceTemplate":
                     queryset = queryset.filter(
-                        **{f"{employee_lookup}__assignments__position__office": hr_office,
-                           f"{employee_lookup}__assignments__is_primary": True}
+                        employee__assignments__position__office=hr_office,
+                        employee__assignments__is_primary=True,
                     ).distinct()
-        if is_employee_group_user(self.request.user) and employee_assignment is not None:
+        if employee_only and employee_assignment is not None:
             employee = employee_assignment.employee
             office = employee_assignment.position.office
             model_name = self.model.__name__
@@ -279,7 +275,7 @@ class ModelListView(AttendanceAccessMixin, ListView):
                 queryset = queryset.filter(
                     Q(office=employee_assignment.position.office) | Q(office__isnull=True)
                 )
-            elif model_name in {"FaceTemplate", "FaceVerificationLog"}:
+            elif model_name == "FaceTemplate":
                 queryset = queryset.filter(employee=employee)
             else:
                 model_fields = {field.name for field in self.model._meta.fields}
@@ -289,6 +285,12 @@ class ModelListView(AttendanceAccessMixin, ListView):
                     queryset = queryset.filter(office=office)
         return queryset
 
+
+    def get_search_query(self, query):
+        search = Q()
+        for field in self.search_fields:
+            search |= Q(**{f"{field}__icontains": query})
+        return search
 
     @staticmethod
     def value_for(obj, field):
@@ -405,6 +407,8 @@ class ModelDetailView(AttendanceAccessMixin, DetailView):
     back_route = ""
     def get_queryset(self):
         queryset = super().get_queryset()
+        if self.model is FaceVerificationLog:
+            return queryset
         from core.permissions import (
             is_employee_group_user,
             is_branch_hr_user,
@@ -434,7 +438,7 @@ class ModelDetailView(AttendanceAccessMixin, DetailView):
                 return queryset.filter(
                     Q(office=employee_assignment.position.office) | Q(office__isnull=True)
                 )
-            if model_name in {"FaceTemplate", "FaceVerificationLog"}:
+            if model_name == "FaceTemplate":
                 return queryset.filter(employee=employee)
             model_fields = {field.name for field in self.model._meta.fields}
             if "office" in model_fields:
@@ -455,7 +459,7 @@ class ModelDetailView(AttendanceAccessMixin, DetailView):
             return queryset.filter(attendance_record__schedule__employee_assignment__position__office=hr_office)
         if model_name == "Holiday":
             return queryset.filter(Q(office=hr_office) | Q(office__isnull=True))
-        if model_name in {"FaceTemplate", "FaceVerificationLog"}:
+        if model_name == "FaceTemplate":
             return queryset.filter(
                 employee__assignments__is_primary=True,
                 employee__assignments__position__office=hr_office,
@@ -2222,6 +2226,7 @@ class FaceAttendanceKioskView(KioskAccessMixin, TemplateView):
 
 
 class FaceAttendanceVerifyView(KioskAccessMixin, View):
+    attempt_attribution = None
     permission_required = (
         "attendance.add_attendanceevent",
         "attendance.add_attendancerecord",
@@ -2344,6 +2349,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             failure_reason=failure_reason[:255],
             model_version=self.model_version,
             occurred_at=occurred_at,
+            **(self.attempt_attribution or {}),
         )
         log.full_clean()
         log.save(force_insert=True)
@@ -2432,6 +2438,12 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             )
             if assignment is None or assignment.position is None or assignment.position.office is None:
                 return self._json_error("No active organizational office assignment was found.", 409, stage="employee")
+            self.attempt_attribution = {
+                "actor_account": request.user,
+                "attempted_employee": logged_employee,
+                "attempt_office_id": assignment.position.office_id,
+                "attempt_department_id": assignment.position.department_id,
+            }
             device = None
             attendance_scope = SimpleNamespace(
                 office=assignment.position.office,
@@ -2445,30 +2457,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         if content_length > self.max_request_size:
             return self._json_error("The captured image is too large.", 413, stage="image")
 
-        if getattr(self, "mobile_mode", False):
-            from employees.models import get_linked_employee
-            logged_employee = get_linked_employee(request.user)
-            if logged_employee is None:
-                return self._json_error("An employee profile is required for mobile attendance.", 403, stage="employee")
-            assignment = (
-                EmployeeAssignment.objects.filter(
-                    employee=logged_employee,
-                    is_primary=True,
-                    start_date__lte=today,
-                )
-                .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
-                .filter(Q(employee__contract_end_date__isnull=True) | Q(employee__contract_end_date__gte=today))
-                .select_related("position__office")
-                .first()
-            )
-            if assignment is None or assignment.position is None or assignment.position.office is None:
-                return self._json_error("No active organizational office assignment was found.", 409, stage="employee")
-            device = None
-            attendance_scope = SimpleNamespace(
-                office=assignment.position.office,
-                office_id=assignment.position.office_id,
-            )
-        else:
+        if not getattr(self, "mobile_mode", False):
             try:
                 device_id = int(request.POST.get("device_id", ""))
             except (TypeError, ValueError):
@@ -2593,6 +2582,8 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                 event_type=FaceVerificationLog.EventType.OTHER,
                 match_result=FaceVerificationLog.MatchResult.ERROR,
                 match_score=score,
+                liveness_result=result.get("liveness_result", FaceVerificationLog.LivenessResult.NOT_CHECKED),
+                liveness_score=result.get("liveness_score"),
                 failure_reason="The matched employee record is unavailable.",
             )
             return self._json_error(
@@ -2602,8 +2593,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             )
         if getattr(self, "mobile_mode", False):
             from employees.models import get_linked_employee
-            logged_employee = get_linked_employee(request.user)
-            if logged_employee is None or employee.pk != logged_employee.pk:
+            if employee.pk != logged_employee.pk or get_linked_employee(request.user) != logged_employee:
                 self._save_verification(
                     device=device,
                     occurred_at=now,
@@ -2861,7 +2851,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         rejection = None
         persistence_stage = "persistence_start"
         verification_log_id = None
-        schedule_id = None
+        schedule_id = schedule.pk
         incident_id = uuid.uuid4()
         existing_record_id = record.pk if record is not None else None
         expected_event_type = ""
@@ -2870,7 +2860,6 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                 locked_schedule = EmployeeSchedule.objects.select_for_update().select_related(
                     "employee_assignment", "employee_assignment__employee", "shift"
                 ).get(pk=schedule.pk)
-                schedule_id = locked_schedule.pk
                 record = AttendanceRecord.objects.select_for_update().filter(schedule=locked_schedule).first()
                 try:
                     # Authoritative decision under the lock: a concurrent request may have
@@ -3085,14 +3074,104 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         )
 
 
-class FaceVerificationListView(ModelListView):
+def _verification_office_scope(offices):
+    kiosk_employee_assignment = EmployeeAssignment.objects.filter(
+        employee_id=OuterRef("employee_id"),
+        position__office_id=OuterRef("device__office_id"),
+        is_primary=True,
+        start_date__lte=OuterRef("occurred_at__date"),
+    ).filter(Q(end_date__isnull=True) | Q(end_date__gte=OuterRef("occurred_at__date")))
+    return (
+        Q(attempted_employee__isnull=False, attempt_office__in=offices)
+        | Q(
+            attempted_employee__isnull=True,
+            schedule__employee_assignment__position__office__in=offices,
+            schedule__shift__office__in=offices,
+        )
+        | (
+            Q(attempted_employee__isnull=True, schedule__isnull=True, device__office__in=offices)
+            & (Q(employee__isnull=True) | Q(Exists(kiosk_employee_assignment)))
+        )
+    )
+
+
+def _verification_department_scope(department_id):
+    return (
+        Q(attempted_employee__isnull=False, attempt_department_id=department_id)
+        | Q(attempted_employee__isnull=True, schedule__employee_assignment__position__department_id=department_id)
+    )
+
+
+def _scope_verification_history(user, queryset):
+    from core.permissions import (
+        is_branch_hr_user, is_director_user, is_employee_group_user,
+        is_executive_institution_user, is_it_admin_user, is_staff_hr_user, is_xefe_user,
+        resolve_branch_hr_office, resolve_director_office, resolve_employee_assignment,
+        resolve_executive_institution_scope, resolve_staff_hr_office, resolve_xefe_assignment,
+    )
+
+    if user.is_superuser or is_it_admin_user(user):
+        return queryset
+    if is_staff_hr_user(user):
+        office = resolve_staff_hr_office(user)
+        return queryset.filter(_verification_office_scope([office])) if office else queryset.none()
+    if is_executive_institution_user(user):
+        scope, _error = resolve_executive_institution_scope(user)
+        return (
+            queryset.filter(_verification_office_scope(scope["offices_qs"]))
+            if scope else queryset.none()
+        )
+    if is_employee_group_user(user):
+        assignment = resolve_employee_assignment(user)
+        if assignment is None:
+            return queryset.none()
+        employee = assignment.employee
+        office = assignment.position.office
+        return queryset.filter(
+            Q(attempted_employee=employee, attempt_office=office)
+            | Q(
+                attempted_employee__isnull=True,
+                employee=employee,
+                schedule__employee_assignment__employee=employee,
+                schedule__employee_assignment__position__office=office,
+                schedule__shift__office=office,
+            )
+        )
+    if is_xefe_user(user):
+        assignment = resolve_xefe_assignment(user)
+        if assignment is None:
+            return queryset.none()
+        return queryset.filter(
+            _verification_office_scope([assignment.position.office]),
+            _verification_department_scope(assignment.position.department_id),
+        )
+    if is_director_user(user):
+        office = resolve_director_office(user)
+    elif is_branch_hr_user(user):
+        office = resolve_branch_hr_office(user)
+    else:
+        return queryset.none()
+    return queryset.filter(_verification_office_scope([office])) if office else queryset.none()
+
+
+class VerificationScopeMixin:
+    def get_queryset(self):
+        queryset = super().get_queryset().select_related(
+            "attempted_employee", "actor_account", "employee", "device", "schedule",
+        )
+        return _scope_verification_history(self.request.user, queryset)
+
+
+class FaceVerificationListView(VerificationScopeMixin, ModelListView):
     model = FaceVerificationLog
     permission_required = "attendance.view_faceverificationlog"
     page_title = "Face Verification History"
     page_description = "Read-only verification outcomes; failures do not create attendance."
-    search_fields = ("employee__employee_id", "device__device_code", "failure_reason")
+    search_fields = ("attempted_employee__employee_id", "device__device_code", "failure_reason")
+
     columns = (
-        ("Employee", "employee"), ("Device", "device"),
+        ("Employee (signed-in account)", "attempted_employee"),
+        ("Other verification subject", "legacy_verification_subject"), ("Device", "device"),
         ("Event", "event_type"), ("Match", "match_result"),
         ("Liveness", "liveness_result"), ("Liveness score", "liveness_score"), ("Match score", "match_score"),
         ("Failure reason", "failure_reason"), ("Occurred", "occurred_at"),
@@ -3107,53 +3186,56 @@ class FaceVerificationListView(ModelListView):
     )
     date_filter_fields = {"start_date": "occurred_at", "end_date": "occurred_at"}
 
-    def get_queryset(self):
-        queryset = super().get_queryset().select_related("employee", "device")
-        from core.permissions import is_employee_group_user, resolve_employee_assignment
+    def get_search_query(self, query):
+        return super().get_search_query(query) | Q(
+            attempted_employee__isnull=True, employee__employee_id__icontains=query,
+        )
 
-        if is_employee_group_user(self.request.user):
-            assignment = resolve_employee_assignment(self.request.user)
-            if assignment is None:
-                return queryset.none()
-            office = assignment.position.office
-            return queryset.filter(
-                employee=assignment.employee,
-                schedule__employee_assignment__employee=assignment.employee,
-                schedule__employee_assignment__position__office=office,
-                schedule__shift__office=office,
-            )
-        return queryset
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        scoped_device_ids = _scope_verification_history(
+            self.request.user, FaceVerificationLog.objects.order_by(),
+        ).values("device_id")
+        for control in context["filter_controls"]:
+            if control["name"] == "device_id":
+                control["choices"] = AttendanceDevice.objects.filter(pk__in=scoped_device_ids).order_by(
+                    "device_name"
+                ).values_list("id", "device_name")
+        return context
 
 
-class FaceVerificationDetailView(ModelDetailView):
+class FaceVerificationDetailView(VerificationScopeMixin, ModelDetailView):
     model = FaceVerificationLog
     permission_required = "attendance.view_faceverificationlog"
     page_title = "Face Verification Details"
     back_route = "attendance:verification-list"
     detail_fields = (
-        ("Employee", "employee"), ("Device", "device"), ("Schedule", "schedule"),
+        ("Employee (signed-in account)", "attempted_employee"),
+        ("Signed-in account", "actor_account"),
+        ("Biometrically matched employee", "biometric_identity"),
+        ("Device", "device"), ("Schedule", "schedule"),
         ("Event type", "event_type"), ("Match result", "match_result"),
         ("Liveness result", "liveness_result"), ("Liveness score", "liveness_score"), ("Match score", "match_score"),
         ("Failure reason", "failure_reason"), ("Model version", "model_version"),
         ("Occurred", "occurred_at"),
     )
 
-    def get_queryset(self):
-        queryset = super().get_queryset().select_related("employee", "device", "schedule")
-        from core.permissions import is_employee_group_user, resolve_employee_assignment
+    def get_context_data(self, **kwargs):
+        from core.permissions import is_it_admin_user
 
-        if is_employee_group_user(self.request.user):
-            assignment = resolve_employee_assignment(self.request.user)
-            if assignment is None:
-                return queryset.none()
-            office = assignment.position.office
-            return queryset.filter(
-                employee=assignment.employee,
-                schedule__employee_assignment__employee=assignment.employee,
-                schedule__employee_assignment__position__office=office,
-                schedule__shift__office=office,
-            )
-        return queryset
+        context = super().get_context_data(**kwargs)
+        log = self.object
+        user = self.request.user
+        if (
+            log.attempted_employee_id and log.employee_id
+            and log.attempted_employee_id != log.employee_id
+            and not (user.is_superuser or is_it_admin_user(user))
+        ):
+            context["details"] = [
+                (label, "Different employee" if field == "biometric_identity" else value)
+                for (label, value), (_, field) in zip(context["details"], self.detail_fields)
+            ]
+        return context
 
 
 class AttendanceRecordListView(ModelListView):
@@ -3274,11 +3356,10 @@ class AttendanceRecordListView(ModelListView):
                     queryset = queryset.filter(attendance_record__schedule__employee_assignment__position__office=hr_office)
                 elif model_name == "Holiday":
                     queryset = queryset.filter(Q(office=hr_office) | Q(office__isnull=True))
-                elif model_name in {"FaceTemplate", "FaceVerificationLog"}:
-                    employee_lookup = "employee" if model_name == "FaceTemplate" else "employee"
+                elif model_name == "FaceTemplate":
                     queryset = queryset.filter(
-                        **{f"{employee_lookup}__assignments__position__office": hr_office,
-                           f"{employee_lookup}__assignments__is_primary": True}
+                        employee__assignments__position__office=hr_office,
+                        employee__assignments__is_primary=True,
                     ).distinct()
         if is_employee_group_user(self.request.user) and employee_assignment is not None:
             employee = employee_assignment.employee
@@ -3294,7 +3375,7 @@ class AttendanceRecordListView(ModelListView):
                 queryset = queryset.filter(
                     Q(office=employee_assignment.position.office) | Q(office__isnull=True)
                 )
-            elif model_name in {"FaceTemplate", "FaceVerificationLog"}:
+            elif model_name == "FaceTemplate":
                 queryset = queryset.filter(employee=employee)
             else:
                 model_fields = {field.name for field in self.model._meta.fields}
@@ -3920,7 +4001,7 @@ def _scope_diagnostic_querysets(user, failed_verifications, persistence_failures
             & Q(schedule__shift__office=office)
         )
         return (
-            failed_verifications.filter(office_scope),
+            failed_verifications.filter(_verification_office_scope([office])),
             persistence_failures.filter(office_scope),
         )
 
@@ -3960,7 +4041,7 @@ class AttendanceExceptionsView(AttendanceAccessMixin, TemplateView):
         department_id = (form_data.get("department") or "").strip()
 
         failed_verifications = FaceVerificationLog.objects.select_related(
-            "employee", "device"
+            "attempted_employee", "employee", "device"
         ).all()
         persistence_failures = AttendancePersistenceFailure.objects.select_related(
             "employee", "schedule"
@@ -3969,6 +4050,14 @@ class AttendanceExceptionsView(AttendanceAccessMixin, TemplateView):
         failed_verifications, persistence_failures = _scope_diagnostic_querysets(
             user, failed_verifications, persistence_failures
         )
+
+        failed_verifications = failed_verifications.filter(
+            ~Q(match_result=FaceVerificationLog.MatchResult.MATCHED)
+            | ~Q(liveness_result=FaceVerificationLog.LivenessResult.PASSED)
+            | ~Q(failure_reason="")
+        )
+        scoped_logs = failed_verifications.order_by()
+        scoped_incidents = persistence_failures.order_by()
 
         # Read-only filters shared by both diagnostic sections. Opening or
         # filtering the page changes no data.
@@ -3979,56 +4068,45 @@ class AttendanceExceptionsView(AttendanceAccessMixin, TemplateView):
             failed_verifications = failed_verifications.filter(occurred_at__date__lte=end_date)
             persistence_failures = persistence_failures.filter(occurred_at__date__lte=end_date)
         if employee_id:
-            failed_verifications = failed_verifications.filter(employee_id=employee_id)
+            failed_verifications = failed_verifications.filter(
+                Q(attempted_employee_id=employee_id)
+                | Q(attempted_employee__isnull=True, employee_id=employee_id)
+            )
             persistence_failures = persistence_failures.filter(employee_id=employee_id)
         if department_id:
             failed_verifications = failed_verifications.filter(
-                schedule__employee_assignment__position__department_id=department_id
+                _verification_department_scope(department_id)
             )
             persistence_failures = persistence_failures.filter(
                 schedule__employee_assignment__position__department_id=department_id
             )
 
-        # Verification logs: failed or inconclusive only, using actual model
-        # result values.
-        failed_verifications = failed_verifications.filter(
-            Q(match_result__in=[
-                FaceVerificationLog.MatchResult.NOT_MATCHED,
-                FaceVerificationLog.MatchResult.AMBIGUOUS,
-                FaceVerificationLog.MatchResult.ERROR,
-            ])
-            | Q(liveness_result__in=[
-                FaceVerificationLog.LivenessResult.FAILED,
-                FaceVerificationLog.LivenessResult.INCONCLUSIVE,
-                FaceVerificationLog.LivenessResult.NOT_CHECKED,
-            ])
-        ).order_by("-occurred_at")[:100]
+        failed_verifications = failed_verifications.order_by("-occurred_at", "-pk")[:100]
 
         persistence_failures = persistence_failures.order_by("-occurred_at", "-pk")[:100]
 
         can_view_verification_logs = user.has_perm("attendance.view_faceverificationlog")
         can_view_persistence_failures = user.has_perm("attendance.view_attendancepersistencefailure")
 
-        # Scoped filter choices: Staff HR sees own branch, all departments.
-        today = timezone.localdate()
-        active_asn = Q(
-            assignments__is_primary=True,
-            assignments__start_date__lte=today,
-        ) & (Q(assignments__end_date__isnull=True) | Q(assignments__end_date__gte=today))
-        active_asn &= (Q(contract_end_date__isnull=True) | Q(contract_end_date__gte=today))
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        office = resolve_staff_hr_office(user) if is_staff_hr_user(user) else None
-        emp_qs = Employee.objects.filter(active_asn)
-        department_choices = []
-        if office is not None:
-            emp_qs = emp_qs.filter(assignments__position__office=office)
-            department_choices = list(
-                Department.objects.filter(office=office, is_active=True)
-                .order_by("department_name")
-                .values("id", "department_name")
-            )
+        # Build choices from the same scoped records used by the two sections.
+        employee_scope = Q(pk__in=[])
+        department_scope = Q(pk__in=[])
+        if can_view_verification_logs:
+            legacy_logs = scoped_logs.filter(attempted_employee__isnull=True)
+            employee_scope |= Q(pk__in=scoped_logs.values("attempted_employee_id"))
+            employee_scope |= Q(pk__in=legacy_logs.values("employee_id"))
+            department_scope |= Q(pk__in=scoped_logs.values("attempt_department_id"))
+            department_scope |= Q(pk__in=legacy_logs.values("schedule__employee_assignment__position__department_id"))
+        if can_view_persistence_failures:
+            employee_scope |= Q(pk__in=scoped_incidents.values("employee_id"))
+            department_scope |= Q(pk__in=scoped_incidents.values("schedule__employee_assignment__position__department_id"))
         employee_choices = list(
-            emp_qs.distinct().order_by("employee_id").values("id", "employee_id", "full_name")[:200]
+            Employee.objects.filter(employee_scope).order_by("employee_id")
+            .values("id", "employee_id", "full_name")[:200]
+        )
+        department_choices = list(
+            Department.objects.filter(department_scope).order_by("department_name")
+            .values("id", "department_name")
         )
 
         context.update(

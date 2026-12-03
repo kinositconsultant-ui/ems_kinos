@@ -1,9 +1,13 @@
 from django.contrib import admin
+from django.db.models.functions import Coalesce
+
+from core.permissions import is_it_admin_user
 from .models import (
     Shift, EmployeeSchedule, AttendanceDevice, FaceTemplate,
     FaceVerificationLog, AttendancePolicy, AttendanceRecord,
     AttendanceEvent, Holiday,
 )
+from .views import _scope_verification_history
 
 
 @admin.register(Shift)
@@ -54,10 +58,48 @@ class FaceTemplateAdmin(admin.ModelAdmin):
 
 @admin.register(FaceVerificationLog)
 class FaceVerificationLogAdmin(admin.ModelAdmin):
-    list_display = ("occurred_at", "employee", "device", "event_type", "match_result", "liveness_result", "liveness_score")
+    list_display = (
+        "occurred_at", "attempted_employee", "legacy_verification_subject", "device",
+        "event_type", "match_result", "liveness_result", "liveness_score",
+    )
     list_filter = ("event_type", "match_result", "liveness_result", "device__office")
-    search_fields = ("employee__employee_id", "device__device_code", "failure_reason")
+    search_fields = ("verification_employee_code", "device__device_code", "failure_reason")
     readonly_fields = tuple(field.name for field in FaceVerificationLog._meta.fields)
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request).select_related("attempted_employee", "employee", "device").annotate(
+            verification_employee_code=Coalesce("attempted_employee__employee_id", "employee__employee_id"),
+        )
+        return _scope_verification_history(request.user, queryset)
+
+    def get_list_filter(self, request):
+        if request.user.is_superuser or is_it_admin_user(request.user):
+            return self.list_filter
+        return self.list_filter[:-1]
+
+    def get_readonly_fields(self, request, obj=None):
+        if (
+            obj and obj.attempted_employee_id and obj.employee_id
+            and obj.attempted_employee_id != obj.employee_id
+            and not (request.user.is_superuser or is_it_admin_user(request.user))
+        ):
+            return tuple(
+                "different_biometric_employee" if field == "employee" else field
+                for field in self.readonly_fields
+            )
+        return self.readonly_fields
+
+    def get_exclude(self, request, obj=None):
+        if "different_biometric_employee" in self.get_readonly_fields(request, obj):
+            return ("employee",)
+        return super().get_exclude(request, obj)
+
+    @admin.display(description="Biometrically matched employee")
+    def different_biometric_employee(self, obj):
+        return "Different employee"
+
+    def has_add_permission(self, request):
+        return False
 
     def has_delete_permission(self, request, obj=None):
         return False

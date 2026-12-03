@@ -293,6 +293,7 @@ class FaceAttendanceKioskTests(KioskFixtureMixin, TestCase):
         self.assertFalse(AttendanceRecord.objects.exists())
 
     def test_unknown_face_is_logged_and_does_not_record_attendance(self):
+        UserEmployeeLink.objects.create(user=self.user, employee=self.employee)
         response = self._post_capture(
             embedding=np.array([-1.0, 0.0, 0.0], dtype=np.float32)
         )
@@ -302,7 +303,10 @@ class FaceAttendanceKioskTests(KioskFixtureMixin, TestCase):
             FaceVerificationLog.objects.get().match_result,
             FaceVerificationLog.MatchResult.NOT_MATCHED,
         )
-        self.assertIsNone(FaceVerificationLog.objects.get().employee_id)
+        log = FaceVerificationLog.objects.get()
+        self.assertIsNone(log.employee_id)
+        self.assertIsNone(log.attempted_employee_id)
+        self.assertIsNone(log.actor_account_id)
         self.assertFalse(AttendanceRecord.objects.exists())
 
     def test_ambiguous_match_is_logged_without_selecting_an_employee(self):

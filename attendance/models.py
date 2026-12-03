@@ -524,6 +524,22 @@ class FaceVerificationLog(models.Model):
     employee = models.ForeignKey(
         "employees.Employee", on_delete=models.SET_NULL, null=True, blank=True, related_name="face_verification_logs"
     )
+    attempted_employee = models.ForeignKey(
+        "employees.Employee", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="face_attendance_attempts",
+    )
+    actor_account = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="face_attendance_attempts",
+    )
+    attempt_office = models.ForeignKey(
+        "organization.Office", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+    )
+    attempt_department = models.ForeignKey(
+        "organization.Department", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+    )
     device = models.ForeignKey(
         AttendanceDevice,
         on_delete=models.PROTECT,
@@ -548,6 +564,19 @@ class FaceVerificationLog(models.Model):
     class Meta:
         ordering = ["-occurred_at"]
         indexes = [models.Index(fields=["occurred_at", "match_result"])]
+
+    @property
+    def biometric_identity(self):
+        if self.employee_id:
+            return self.employee
+        if self.attempted_employee_id and self.match_result == self.MatchResult.MATCHED:
+            return "Employee unavailable"
+        return "Unidentified"
+
+    @property
+    def legacy_verification_subject(self):
+        if not self.attempted_employee_id:
+            return self.biometric_identity
 
     def clean(self):
         super().clean()

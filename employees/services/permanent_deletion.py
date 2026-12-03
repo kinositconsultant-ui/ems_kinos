@@ -40,6 +40,7 @@ DETACH = {
     (EmployeeRequest, "attendance_record"): "Other requests linked to deleted attendance records",
     (AttendanceEvent, "verification_log"): "Other attendance events linked to deleted verification logs",
     (FaceVerificationLog, "schedule"): "Other verification logs linked to deleted schedules",
+    (FaceVerificationLog, "employee"): "Biometric matches in other employees' verification logs",
     (AttendancePersistenceFailure, "schedule"): "Other failure logs linked to deleted schedules",
     (AttendancePersistenceFailure, "attendance_record"): "Other failure logs linked to deleted attendance records",
     (Notification, "request"): "Shared notifications linked to deleted requests",
@@ -73,8 +74,12 @@ def deletion_preview(employee, actor, *, lock=False):
     schedules = select(EmployeeSchedule, models.Q(employee_assignment_id__in=assignments))
     attendance = select(AttendanceRecord, models.Q(schedule_id__in=schedules))
     select(AttendanceEvent, models.Q(attendance_record_id__in=attendance))
-    # A named employee owns the log. Use its operational context only when unassigned.
-    select(FaceVerificationLog, by_employee | models.Q(employee_id=None, schedule_id__in=schedules))
+    # Self-service logs belong to the attempted employee. For other logs, retain
+    # the existing biometric employee and schedule ownership rules.
+    select(FaceVerificationLog, models.Q(attempted_employee_id=employee_id) | (
+        models.Q(attempted_employee_id=None)
+        & (by_employee | models.Q(employee_id=None, schedule_id__in=schedules))
+    ))
     select(AttendancePersistenceFailure, by_employee | (
         models.Q(employee_id=None) & (
             models.Q(attendance_record_id__in=attendance)

@@ -120,6 +120,23 @@ class EmployeePermanentDeletionTests(TransactionTestCase):
         self.assertEqual(self.submit({"token": ""}).status_code, 409)
         self.employee.refresh_from_db()
 
+    def test_verification_attempt_ownership_and_cross_employee_biometric_detachment(self):
+        other = Employee.objects.create(employee_id="EMP-OTHER", full_name="Other employee")
+        account = get_user_model().objects.create_user(username="attempt-account")
+        UserEmployeeLink.objects.create(user=account, employee=self.employee)
+        owned = self.face_log(attempted_employee=self.employee, employee=other, actor_account=account)
+        retained = self.face_log(attempted_employee=other, employee=self.employee, actor_account=self.admin)
+        preview = self.preview()
+        self.assertEqual(preview["blockers"], [])
+        self.assertEqual(self.submit(preview).status_code, 302)
+        self.assertFalse(FaceVerificationLog.objects.filter(pk=owned.pk).exists())
+        retained.refresh_from_db()
+        self.assertIsNone(retained.employee_id)
+        self.assertEqual(retained.match_result, "matched")
+        self.assertEqual(retained.attempted_employee, other)
+        self.assertEqual(retained.actor_account, self.admin)
+        account.refresh_from_db()
+
     def test_complete_employee_deletion_retains_cross_employee_and_actor_records(self):
         user = get_user_model().objects.create_user(username="shared-account")
         admin_account = get_user_model().objects.create_superuser(username="linked-superuser")
