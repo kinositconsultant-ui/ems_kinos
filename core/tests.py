@@ -470,6 +470,12 @@ class EmployeeDashboardTests(TestCase):
         self.assertIn("print-id-card", content)
         self.assertIn("employee_id_card_print.css", content)
         self.assertIn("employee-id-card-printable", content)
+        self.assertIn("employee_id_card_print.js", content)
+        self.assertRegex(
+            content,
+            r'<section class="card emp-card mb-3">\s*'
+            r'<div class="card-header emp-card-header[^"]*no-print"',
+        )
 
     def test_hr_and_superuser_keep_existing_dashboards(self):
         from django.contrib.auth.models import Group

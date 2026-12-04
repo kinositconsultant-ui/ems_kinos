@@ -1,4 +1,5 @@
 {% extends "adminlte/page.html" %}
+{% load static %}
 
 {% block page_title %}Dashboard{% endblock %}
 
@@ -957,5 +958,7 @@
     if (period) { period.addEventListener('change', syncPeriod); syncPeriod(); }
 })();
 </script>
+{% else %}
+<script src="{% static 'employees/js/employee_id_card_print.js' %}"></script>
 {% endif %}
 {% endblock %}

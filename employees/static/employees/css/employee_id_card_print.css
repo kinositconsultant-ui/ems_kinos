@@ -11,4 +11,5 @@
         margin: 0 !important; border-radius: 0 !important; box-shadow: none !important;
         font-size: 2.7mm;        /* 20em = 54mm, so the whole card scales exactly */
     }
+    .emp-dashboard-wrapper .emp-card { transform: none !important; }
 }
