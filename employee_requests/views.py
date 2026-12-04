@@ -19,7 +19,7 @@ import calendar
 
 from audittrail.models import AuditLog
 from audittrail.services import log_action
-from employees.models import EmployeeAssignment
+from employees.models import EmployeeAssignment, get_linked_employee
 from organization.models import Office
 
 from .forms import DecisionForm, LeaveTypeForm, RequestForm
@@ -31,6 +31,13 @@ from core.permissions import (
     resolve_hr_office,
 )
 from .models import EmployeeRequest, LeaveType, Notification, RequestApproval
+
+
+from .workflow_permissions import (
+    can_process_request, can_review_as_staff_hr, can_submit_employee_request, has_read_only_request_role,
+    is_read_only_reviewer,
+    is_request_owner,
+)
 
 
 User = get_user_model()
@@ -131,7 +138,7 @@ def staff_hr_processing_base_queryset(user):
     fails closed. Includes both processed and unprocessed approved records
     for authorized history visibility; callers may narrow further.
     """
-    from core.permissions import resolve_staff_hr_office, STAFF_HR_GROUP
+    from core.permissions import STAFF_HR_GROUP, resolve_staff_hr_office, scope_organizational_queryset
 
     if not getattr(user, "is_authenticated", False):
         return EmployeeRequest.objects.none()
@@ -156,7 +163,7 @@ def staff_hr_processing_base_queryset(user):
     office = resolve_staff_hr_office(user)
     if office is None:
         return EmployeeRequest.objects.none()
-    return EmployeeRequest.objects.select_related(
+    queryset = EmployeeRequest.objects.select_related(
         "employee_assignment__employee",
         "employee_assignment__position__office",
         "employee_assignment__position__department",
@@ -165,6 +172,10 @@ def staff_hr_processing_base_queryset(user):
     ).filter(
         branch=office,
         status=EmployeeRequest.Status.APPROVED,
+    )
+    return scope_organizational_queryset(
+        user, queryset, "employee_assignment__position__office_id",
+        "employee_assignment__position__department_id",
     )
 
 
@@ -192,29 +203,21 @@ def can_decide_request_approval(user, approval):
     Preserves existing non-HR approver authorization and adds office-scoped
     HR eligibility without granting global change_requestapproval.
     """
-    from core.permissions import is_hr_user, resolve_hr_office
+    from core.permissions import resolve_director_office
 
-    if approval is None or user is None or not getattr(user, "is_authenticated", False):
+    if approval is None or not getattr(user, "is_authenticated", False):
         return False
-    from core.permissions import (
-        DIRECTOR_GROUP,
-        resolve_director_office,
-        resolve_xefe_assignment,
-        XEFE_GROUP,
-    )
-    if approval.decision != RequestApproval.Decision.PENDING:
+    if approval.decision != RequestApproval.Decision.PENDING or approval.approver_id != user.pk:
         return False
-    request_record = getattr(approval, "request", None)
-    if request_record is None:
+    request_record = approval.request
+    if is_request_owner(user, request_record):
         return False
-    if request_record.submitted_by_id == user.pk:
-        return False
-    req_emp = request_record.employee_assignment.employee
-    from employees.models import is_user_linked_to_employee
-    if is_user_linked_to_employee(user, req_emp):
-        return False
-    if approval.approver_id != user.pk:
-        return False
+    if request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
+        return (
+            approval.step_number == 1
+            and request_record.status == EmployeeRequest.Status.PENDING
+            and can_review_as_staff_hr(user, request_record)
+        )
     if request_record.branch_id != request_record.employee_assignment.position.office_id:
         return False
     if request_record.forwarded_at is None:
@@ -488,10 +491,14 @@ class RequestListView(RequestAccessMixin, ListView):
         )
 
         hr_office = resolve_hr_office(self.request.user) if is_hr_user(self.request.user) else None
-        employee = getattr(self.request.user, "employee_profile", None)
+        from core.permissions import get_linked_employee, is_employee_group_user, is_it_admin_user
+
+        employee = get_linked_employee(self.request.user)
         role_names = {DIRECTOR_GROUP, XEFE_GROUP, STAFF_HR_GROUP}
         is_workflow_role = bool(set(self.request.user.groups.values_list("name", flat=True)) & role_names)
-        if not self.request.user.is_staff and not is_hr_user(self.request.user) and not is_workflow_role:
+        if is_employee_group_user(self.request.user):
+            queryset = queryset.filter(employee_assignment__employee=employee) if employee else queryset.none()
+        elif not (self.request.user.is_superuser or is_it_admin_user(self.request.user) or is_hr_user(self.request.user) or is_workflow_role):
             if employee is None:
                 queryset = queryset.none()
             else:
@@ -544,9 +551,10 @@ class RequestListView(RequestAccessMixin, ListView):
                 queryset.filter(
                     employee_assignment__position__office=assignment.position.office,
                     employee_assignment__position__department=assignment.position.department,
-                    approval_steps__approver=self.request.user,
-                    approval_steps__step_number=1,
-                )
+                ).filter(
+                    Q(request_type__in=EmployeeRequest.DIRECT_HR_TYPES, branch_id=assignment.position.office_id)
+                    | Q(approval_steps__approver=self.request.user, approval_steps__step_number=1)
+                ).distinct()
                 if assignment else queryset.none()
             )
         if self.request.user.groups.filter(name=STAFF_HR_GROUP).exists():
@@ -558,7 +566,9 @@ class RequestListView(RequestAccessMixin, ListView):
             # processing filter narrows without expanding scope.
             queryset = queryset.filter(
                 branch=office,
-                status=EmployeeRequest.Status.APPROVED,
+            ).filter(
+                Q(status=EmployeeRequest.Status.APPROVED)
+                | Q(workflow_stage=EmployeeRequest.STAFF_HR_REVIEW)
             )
             processing = self.request.GET.get("processing", "all")
             if processing == "waiting":
@@ -596,7 +606,7 @@ class RequestListView(RequestAccessMixin, ListView):
                 else "Requests are processed through assigned approval steps."
             ),
             search_query=self.request.GET.get("q", ""),
-            can_add=self.request.user.has_perm("employee_requests.add_employeerequest"),
+            can_add=can_submit_employee_request(self.request.user),
             request_types=EmployeeRequest.RequestType.choices,
             request_statuses=EmployeeRequest.Status.choices,
             offices=_offices_qs,
@@ -706,10 +716,14 @@ class RequestDetailView(RequestAccessMixin, DetailView):
             resolve_director_office, resolve_xefe_assignment, resolve_staff_hr_office,
         )
 
-        employee = getattr(self.request.user, "employee_profile", None)
+        from core.permissions import get_linked_employee, is_employee_group_user, is_it_admin_user
+
+        employee = get_linked_employee(self.request.user)
         role_names = {DIRECTOR_GROUP, XEFE_GROUP, STAFF_HR_GROUP}
         is_workflow_role = bool(set(self.request.user.groups.values_list("name", flat=True)) & role_names)
-        if not self.request.user.is_staff and not is_hr_user(self.request.user) and not is_workflow_role:
+        if is_employee_group_user(self.request.user):
+            queryset = queryset.filter(employee_assignment__employee=employee) if employee else queryset.none()
+        elif not (self.request.user.is_superuser or is_it_admin_user(self.request.user) or is_hr_user(self.request.user) or is_workflow_role):
             if employee is None:
                 queryset = queryset.none()
             else:
@@ -731,9 +745,10 @@ class RequestDetailView(RequestAccessMixin, DetailView):
                 queryset.filter(
                     employee_assignment__position__office=assignment.position.office,
                     employee_assignment__position__department=assignment.position.department,
-                    approval_steps__approver=self.request.user,
-                    approval_steps__step_number=1,
-                )
+                ).filter(
+                    Q(request_type__in=EmployeeRequest.DIRECT_HR_TYPES, branch_id=assignment.position.office_id)
+                    | Q(approval_steps__approver=self.request.user, approval_steps__step_number=1)
+                ).distinct()
                 if assignment else queryset.none()
             )
         if self.request.user.groups.filter(name=STAFF_HR_GROUP).exists():
@@ -741,7 +756,9 @@ class RequestDetailView(RequestAccessMixin, DetailView):
             queryset = (
                 queryset.filter(
                     branch=office,
-                    status=EmployeeRequest.Status.APPROVED,
+                ).filter(
+                    Q(status=EmployeeRequest.Status.APPROVED)
+                    | Q(workflow_stage=EmployeeRequest.STAFF_HR_REVIEW)
                 )
                 if office
                 else queryset.none()
@@ -752,6 +769,11 @@ class RequestDetailView(RequestAccessMixin, DetailView):
         from core.permissions import XEFE_GROUP, DIRECTOR_GROUP, resolve_xefe_assignment
 
         user = self.request.user
+        if request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
+            task = request_record.approval_steps.filter(
+                approver=user, decision=RequestApproval.Decision.PENDING,
+            ).first()
+            return task if can_decide_request_approval(user, task) else None
         if not user.has_perms([
             "employee_requests.view_requestapproval",
             "employee_requests.change_requestapproval",
@@ -787,8 +809,6 @@ class RequestDetailView(RequestAccessMixin, DetailView):
         context = super().get_context_data(**kwargs)
         request_record = self.object
         review_task = self._get_review_task(request_record)
-        from core.permissions import resolve_staff_hr_office
-        staff_hr_office = resolve_staff_hr_office(self.request.user)
         attachment_name = (
             request_record.attachment.name.rsplit("/", 1)[-1]
             if request_record.attachment else ""
@@ -799,14 +819,22 @@ class RequestDetailView(RequestAccessMixin, DetailView):
             related_notifications=request_record.notifications.filter(
                 recipient_user=self.request.user
             ),
+            awaiting_legacy_routing=(
+                request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES
+                and request_record.workflow_stage != EmployeeRequest.STAFF_HR_REVIEW
+                and request_record.status in (EmployeeRequest.Status.PENDING, EmployeeRequest.Status.UNDER_REVIEW)
+            ),
             can_edit=(
-                request_record.status == EmployeeRequest.Status.PENDING
+                not is_read_only_reviewer(self.request.user, request_record)
+                and request_record.status == EmployeeRequest.Status.PENDING
                 and request_record.forwarded_at is None
+                and request_record.workflow_stage != EmployeeRequest.STAFF_HR_REVIEW
                 and request_record.submitted_by_id == self.request.user.pk
                 and self.request.user.has_perm("employee_requests.change_employeerequest")
             ),
             can_cancel=(
-                request_record.status == EmployeeRequest.Status.PENDING
+                not is_read_only_reviewer(self.request.user, request_record)
+                and request_record.status == EmployeeRequest.Status.PENDING
                 and not request_record.approval_steps.exists()
                 and (
                     request_record.submitted_by_id == self.request.user.pk
@@ -824,12 +852,13 @@ class RequestDetailView(RequestAccessMixin, DetailView):
                 if review_task is not None else ""
             ),
             task_role=(
-                "xefe" if review_task is not None and review_task.step_number == 1
+                "staff_hr" if review_task and request_record.workflow_stage == EmployeeRequest.STAFF_HR_REVIEW
+                else "xefe" if review_task is not None and review_task.step_number == 1
                 else "director" if review_task is not None else ""
             ),
             task_caption=(
                 "Review and forward" if review_task is not None
-                and review_task.step_number == 1 else "Review and decide"
+                and request_record.workflow_stage == "xefe_review" else "Review and decide"
             ),
             # Hide My Requests for Xefe, preserve Employess, superuser exception
             show_my_requests=(
@@ -839,19 +868,9 @@ class RequestDetailView(RequestAccessMixin, DetailView):
                 or self.request.user.is_superuser
             ),
             can_process_schedule=(
-                staff_hr_office is not None
-                and self.request.user.groups.filter(
-                    name="Staff HR"
-                ).exists()
-                and self.request.user.has_perm(
-                    "employee_requests.change_employeerequest"
-                )
-                and request_record.status
-                == EmployeeRequest.Status.APPROVED
+                can_process_request(self.request.user, request_record)
+                and request_record.status == EmployeeRequest.Status.APPROVED
                 and request_record.schedule_processed_at is None
-                and request_record.branch_id == staff_hr_office.pk
-                and request_record.employee_assignment.position.office_id
-                == staff_hr_office.pk
             ),
         )
         return context
@@ -870,7 +889,8 @@ class RequestCancelView(LoginRequiredMixin, View):
 
     def _can_cancel(self, request_record):
         return (
-            request_record.status == EmployeeRequest.Status.PENDING
+            not is_read_only_reviewer(self.request.user, request_record)
+            and request_record.status == EmployeeRequest.Status.PENDING
             and not request_record.approval_steps.exists()
             and (
                 request_record.submitted_by_id == self.request.user.pk
@@ -939,8 +959,8 @@ class RequestFormContextMixin:
 
     def get_form_kwargs(self):
         kwargs = super().get_form_kwargs()
-        employee = getattr(self.request.user, "employee_profile", None)
-        kwargs["employee"] = employee if employee is not None and not self.request.user.is_staff else None
+        employee = get_linked_employee(self.request.user)
+        kwargs["employee"] = employee if not self.request.user.is_superuser else None
         kwargs["user"] = self.request.user
         return kwargs
 
@@ -970,58 +990,44 @@ class RequestFormContextMixin:
                     "Request routing must be updated through the explicit workflow."
                 )
         else:
+            if form.instance.request_type not in EmployeeRequest.SUBMITTABLE_TYPES:
+                raise PermissionDenied("New requests must be Leave or Business Trip.")
             form.instance.request_number = f"REQ-{timezone.now():%Y%m%d}-{uuid4().hex[:10].upper()}"
             form.instance.submitted_by = self.request.user
         is_update = bool(form.instance.pk)
 
-        reviewers = []
-        submitter_employee_ids = set()
-        assignment = None
-        if not is_update:
-            try:
-
-                assignment = getattr(form.instance, "employee_assignment", None) or form.cleaned_data.get("employee_assignment")
-                if assignment is not None:
-                    submitter_employee_ids = set(assignment.employee.get_linked_user_ids(active_only=True))
-            except Exception:
-                submitter_employee_ids = set()
-            try:
-                office = (getattr(form.instance, "employee_assignment", None) or form.cleaned_data.get("employee_assignment")).position.office
-            except Exception:
-                office = None
-            form.instance.branch = office
-            reviewers = eligible_xefe_for_request(form.instance) if assignment is not None else []
-            reviewers = [u for u in reviewers if u.pk not in submitter_employee_ids and u.pk != self.request.user.pk]
-            if len(reviewers) != 1:
-                messages.error(
-                    self.request,
-                    "Request routing is not configured: exactly one eligible Xefe must be "
-                    "assigned to the request's office and department.",
-                )
-                return self.form_invalid(form)
-
         with transaction.atomic():
+            if is_update:
+                locked = EmployeeRequest.objects.select_for_update().get(pk=form.instance.pk)
+                if (
+                    locked.status != EmployeeRequest.Status.PENDING
+                    or locked.forwarded_at is not None
+                    or is_read_only_reviewer(self.request.user, locked)
+                    or "request_type" in form.changed_data
+                    or locked.workflow_stage == EmployeeRequest.STAFF_HR_REVIEW
+                ):
+                    raise PermissionDenied("This request cannot be edited in its current workflow.")
+            else:
+                form.instance.branch = form.instance.employee_assignment.position.office
+                reviewers = [
+                    user for user in eligible_xefe_for_request(form.instance)
+                    if not is_request_owner(user, form.instance)
+                ]
+                if len(reviewers) != 1:
+                    form.add_error(None, (
+                        "Request routing is not configured: exactly one eligible Xefe must be "
+                        "assigned to the request's office and department."
+                    ))
+                    return self.form_invalid(form)
+
             response = super().form_valid(form)
             if not is_update:
-                # Re-derive from the persisted object for trusted server-side values.
-                try:
-
-                    submitter_employee_ids = set(self.object.employee_assignment.employee.get_linked_user_ids(active_only=True))
-                except Exception:
-                    submitter_employee_ids = set()
-                reviewers = eligible_xefe_for_request(self.object)
-                reviewers = [u for u in reviewers if u.pk not in submitter_employee_ids and u.pk != self.request.user.pk]
-                if len(reviewers) != 1:
-                    raise PermissionDenied(
-                        "Request routing configuration changed before the request could be saved."
-                    )
                 for reviewer in reviewers:
                     RequestApproval.objects.get_or_create(
                         request=self.object,
                         approver=reviewer,
                         step_number=1,
                     )
-                for reviewer in reviewers:
                     create_in_app_notification(
                         recipient=reviewer,
                         request_record=self.object,
@@ -1057,17 +1063,8 @@ class RequestCreateView(RequestAccessMixin, RequestFormContextMixin, CreateView)
     def get_success_url(self):
         return reverse("employee_requests:request-detail", args=[self.object.pk])
 
-    def dispatch(self, request, *args, **kwargs):
-        if (
-            request.user.is_authenticated
-            and not request.user.is_staff
-            and getattr(request.user, "employee_profile", None) is None
-        ):
-            raise PermissionDenied("An employee profile is required to submit a request.")
-        if request.user.is_authenticated and not request.user.is_superuser:
-            if not request.user.groups.filter(name="Employess").exists():
-                raise PermissionDenied("Only accounts in the Employess group may submit requests.")
-        return super().dispatch(request, *args, **kwargs)
+    def has_permission(self):
+        return can_submit_employee_request(self.request.user)
 
 
 class RequestUpdateView(RequestAccessMixin, RequestFormContextMixin, UpdateView):
@@ -1089,6 +1086,9 @@ class RequestUpdateView(RequestAccessMixin, RequestFormContextMixin, UpdateView)
             forwarded_at__isnull=True,
             submitted_by=self.request.user,
         )
+        queryset = queryset.exclude(workflow_stage=EmployeeRequest.STAFF_HR_REVIEW)
+        if has_read_only_request_role(self.request.user):
+            queryset = queryset.exclude(request_type__in=EmployeeRequest.DIRECT_HR_TYPES)
         return queryset
 
     def get_success_url(self):
@@ -1110,6 +1110,39 @@ class RequestUpdateView(RequestAccessMixin, RequestFormContextMixin, UpdateView)
         return response
 
 
+def scoped_approval_tasks(user, queryset):
+    from core.permissions import resolve_director_office, resolve_staff_hr_office, resolve_xefe_assignment
+
+    queryset = queryset.filter(approver=user)
+    direct = Q(
+        request__request_type__in=EmployeeRequest.DIRECT_HR_TYPES,
+        request__workflow_stage=EmployeeRequest.STAFF_HR_REVIEW,
+        step_number=1,
+    )
+    groups = set(user.groups.values_list("name", flat=True))
+    if XEFE_GROUP in groups:
+        assignment = resolve_xefe_assignment(user)
+        if assignment:
+            return queryset.exclude(direct).filter(
+                step_number=1,
+                request__branch_id=assignment.position.office_id,
+                request__employee_assignment__position__office_id=assignment.position.office_id,
+                request__employee_assignment__position__department_id=assignment.position.department_id,
+            )
+    elif DIRECTOR_GROUP in groups:
+        office = resolve_director_office(user)
+        if office:
+            return queryset.exclude(direct).filter(step_number=2, request__branch=office)
+    elif staff_hr_processing_enabled(user):
+        office = resolve_staff_hr_office(user)
+        if office:
+            return queryset.filter(
+                direct, request__branch=office,
+                request__employee_assignment__position__office=office,
+            )
+    return queryset.none()
+
+
 class ApprovalListView(RequestAccessMixin, ListView):
     model = RequestApproval
     template_name = "employee_requests/approval_list.html"
@@ -1122,44 +1155,18 @@ class ApprovalListView(RequestAccessMixin, ListView):
         queryset = RequestApproval.objects.select_related(
             "request__employee_assignment__employee", "approver"
         )
-        from core.permissions import DIRECTOR_GROUP, XEFE_GROUP, resolve_xefe_assignment
-        if (
-            self.request.user.groups.filter(name__in=[XEFE_GROUP, DIRECTOR_GROUP]).exists()
-            and self.request.user.has_perm("employee_requests.view_requestapproval")
-        ):
-            queryset = queryset.filter(approver=self.request.user)
-        else:
-            queryset = queryset.none()
-        if self.request.user.groups.filter(name=XEFE_GROUP).exists():
-            assignment = resolve_xefe_assignment(self.request.user)
-            queryset = (
-                queryset.filter(
-                    step_number=1,
-                    request__employee_assignment__position__office=assignment.position.office,
-                    request__employee_assignment__position__department=assignment.position.department,
-                    request__branch_id=assignment.position.office_id,
-                )
-                if assignment else queryset.none()
-            )
-        if self.pending_only:
-            queryset = queryset.filter(decision=RequestApproval.Decision.PENDING)
-        return queryset
+        return scoped_approval_tasks(self.request.user, queryset).filter(
+            **({"decision": RequestApproval.Decision.PENDING} if self.pending_only else {})
+        )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context["page_title"] = "Pending Approvals" if self.pending_only else "Approval History"
+        context["show_schedule_processing"] = staff_hr_processing_enabled(self.request.user)
         return context
 
 
 class PendingApprovalListView(LoginRequiredMixin, View):
-    """Approval Inbox landing.
-
-    - Xefe/Director: existing RequestApproval tasks (unchanged).
-    - Staff HR processing workspace (view+change_employeerequest, eligible
-      branch scope): Schedule Processing summary with Waiting/Processed links.
-      No RequestApproval rows are created or queried for Staff HR.
-    """
-
     raise_exception = True
 
     def get(self, request, *args, **kwargs):
@@ -1194,6 +1201,10 @@ class PendingApprovalListView(LoginRequiredMixin, View):
         if show_approval:
             return ApprovalListView.as_view(pending_only=True)(request, *args, **kwargs)
         if has_processing:
+            if has_approval and scoped_approval_tasks(user, RequestApproval.objects.all()).filter(
+                decision=RequestApproval.Decision.PENDING,
+            ).exists():
+                return ApprovalListView.as_view(pending_only=True)(request, *args, **kwargs)
             return redirect("employee_requests:schedule-processing-waiting")
         raise PermissionDenied
 
@@ -1210,11 +1221,10 @@ class ApprovalDetailView(RequestAccessMixin, DetailView):
             "request__leave_type",
             "approver",
         )
-        if self.request.user.has_perm("employee_requests.change_requestapproval") or is_hr_user(self.request.user):
-            queryset = queryset.filter(approver=self.request.user)
-        else:
-            queryset = queryset.filter(request__submitted_by=self.request.user)
-        return queryset
+        user = self.request.user
+        if user.groups.filter(name__in=(XEFE_GROUP, DIRECTOR_GROUP, STAFF_HR_GROUP)).exists():
+            return scoped_approval_tasks(user, queryset)
+        return queryset.filter(request__submitted_by=user)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1222,44 +1232,29 @@ class ApprovalDetailView(RequestAccessMixin, DetailView):
         context.update(
             decision_form=DecisionForm(),
             can_decide=can_decide_request_approval(self.request.user, approval),
-            is_xefe=self.request.user.groups.filter(name="Xefe_Departamentu").exists(),
+            is_xefe=(
+                approval.request.request_type not in EmployeeRequest.DIRECT_HR_TYPES
+                and approval.approver_id == self.request.user.pk
+                and not is_request_owner(self.request.user, approval.request)
+                and scoped_approval_tasks(self.request.user, RequestApproval.objects.filter(pk=approval.pk)).exists()
+                and approval.decision == RequestApproval.Decision.PENDING
+                and self.request.user.has_perm("employee_requests.change_requestapproval")
+                and self.request.user.groups.filter(name=XEFE_GROUP).exists()
+            ),
         )
         return context
 
 
 def process_request_decision(*, request, approval, decision, note=""):
+    if decision not in (RequestApproval.Decision.APPROVED, RequestApproval.Decision.REJECTED):
+        raise ValueError("A final decision must approve or reject the request.")
     with transaction.atomic():
-        approval = RequestApproval.objects.select_for_update().select_related(
-            "request__employee_assignment__employee",
-            "request__employee_assignment__position__office",
-        ).get(pk=approval.pk)
-        request_record = EmployeeRequest.objects.select_for_update().get(
-            pk=approval.request_id
-        )
+        request_record = EmployeeRequest.objects.select_for_update().get(pk=approval.request_id)
+        approval = RequestApproval.objects.select_for_update().get(pk=approval.pk)
+        approval.request = request_record
         previous_status = request_record.status
-        if approval.decision != RequestApproval.Decision.PENDING:
-            raise PermissionDenied("This approval step has already been processed.")
-        if approval.step_number != 2 or request_record.workflow_stage != "director":
-            raise PermissionDenied("Only an assigned Director decision is final.")
-        if request_record.status not in (
-            EmployeeRequest.Status.PENDING,
-            EmployeeRequest.Status.UNDER_REVIEW,
-        ):
-            raise PermissionDenied("This request is no longer awaiting a decision.")
-        if request_record.forwarded_at is None:
-            raise PermissionDenied("This request has not been forwarded by Xefe.")
-        if not RequestApproval.objects.filter(
-            request=request_record,
-            step_number=1,
-            decision=RequestApproval.Decision.RECOMMENDED,
-        ).exists():
-            raise PermissionDenied("The Xefe review step has not been completed.")
-        if request_record.submitted_by_id == request.user.pk:
-            raise PermissionDenied("A requester cannot approve or reject their own request.")
-        from employees.models import is_user_linked_to_employee
-        req_emp = request_record.employee_assignment.employee
-        if is_user_linked_to_employee(request.user, req_emp):
-            raise PermissionDenied("A requester cannot approve or reject their own request.")
+        if not can_decide_request_approval(request.user, approval):
+            raise PermissionDenied("This request is no longer awaiting your decision.")
         if RequestApproval.objects.filter(
             request=request_record,
             step_number__lt=approval.step_number,
@@ -1335,6 +1330,8 @@ def process_request_decision(*, request, approval, decision, note=""):
                 message=f"Your request {request_record.request_number} has been approved.",
             )
             for recipient in eligible_staff_hr_for_request(request_record):
+                if not can_process_request(recipient, request_record):
+                    continue
                 create_in_app_notification(
                     recipient=recipient,
                     request_record=request_record,
@@ -1405,11 +1402,15 @@ class RequestForwardView(RequestAccessMixin, View):
             or assignment.position.department_id != request_assignment.department_id
             or request_record.branch_id != request_assignment.office_id
             or approval.step_number != 1
+            or request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES
+            or is_request_owner(request.user, request_record)
         ):
             raise PermissionDenied("You are not authorized to forward this request.")
         with transaction.atomic():
-            approval = RequestApproval.objects.select_for_update().select_related("request").get(pk=approval.pk)
             request_record = EmployeeRequest.objects.select_for_update().get(pk=request_record.pk)
+            approval = RequestApproval.objects.select_for_update().get(pk=approval.pk)
+            if request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
+                raise PermissionDenied("This request cannot be forwarded to Director.")
             if approval.decision != RequestApproval.Decision.PENDING:
                 raise PermissionDenied("This request has already been forwarded or reviewed.")
             if request_record.status != EmployeeRequest.Status.PENDING or request_record.workflow_stage != "xefe_review":
@@ -1480,6 +1481,7 @@ class StaffScheduleProcessPreviewView(RequestAccessMixin, DetailView):
             preview=preview,
             can_confirm=(
                 self.request.user.has_perm("employee_requests.change_employeerequest")
+                and can_process_request(self.request.user, self.object)
                 and preview.can_apply
             ),
         )
@@ -1510,8 +1512,10 @@ class StaffScheduleProcessView(RequestAccessMixin, View):
             raise PermissionDenied("You are not authorized to process schedule results.")
         if request_record.branch_id != office.pk or request_record.employee_assignment.position.office_id != office.pk:
             raise Http404()
+        if not can_process_request(request.user, request_record):
+            raise PermissionDenied("You are not authorized to process this request.")
         if request_record.status != EmployeeRequest.Status.APPROVED:
-            messages.error(request, "Only Director-approved requests can be processed.")
+            messages.error(request, "Only approved requests can be processed.")
             return redirect("employee_requests:request-detail", pk=pk)
         if request.POST.get("confirm") != "1":
             return redirect("employee_requests:request-process-preview", pk=pk)
@@ -1521,7 +1525,7 @@ class StaffScheduleProcessView(RequestAccessMixin, View):
             messages.error(request, "Review the current schedule-processing preview and confirm from that page before applying changes.")
             return redirect("employee_requests:request-process-preview", pk=pk)
         try:
-            obj, state, results = apply_schedule_processing(
+            obj, state, _ = apply_schedule_processing(
                 request_record, actor_user=request.user, office=office,
                 ip_address=request.META.get("REMOTE_ADDR"), fingerprint=fingerprint,
             )
@@ -1532,7 +1536,7 @@ class StaffScheduleProcessView(RequestAccessMixin, View):
         if state == "already_processed":
             messages.info(request, "Schedule processing has already been recorded for this request.")
         else:
-            messages.success(request, f"Staff HR schedule processing recorded ({len(results)} schedule(s) affected).")
+            messages.success(request, "Staff HR processing recorded.")
         return redirect("employee_requests:request-detail", pk=obj.pk)
 
 class ApprovalDecisionView(RequestAccessMixin, View):
@@ -1562,16 +1566,12 @@ class ApprovalDecisionView(RequestAccessMixin, View):
                 raise Http404()
         if not can_decide_request_approval(request.user, approval):
             raise PermissionDenied("You are not authorized to decide this request.")
-        try:
-            approval, request_record = process_request_decision(
-                request=request,
-                approval=approval,
-                decision=decision,
-                note=form.cleaned_data["decision_note"],
-            )
-        except PermissionDenied as exc:
-            messages.error(request, str(exc))
-            return redirect("employee_requests:approval-detail", pk=pk)
+        approval, request_record = process_request_decision(
+            request=request,
+            approval=approval,
+            decision=decision,
+            note=form.cleaned_data["decision_note"],
+        )
 
         messages.success(request, f"Request decision recorded: {approval.get_decision_display()}.")
         return redirect("employee_requests:approval-detail", pk=approval.pk)

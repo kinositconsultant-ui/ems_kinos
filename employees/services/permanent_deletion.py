@@ -72,7 +72,7 @@ def deletion_preview(employee, actor, *, lock=False):
     assignments = select(EmployeeAssignment, by_employee)
     select(SHIFT_TARGETS, models.Q(employeeassignment_id__in=assignments), "shift_id")
     schedules = select(EmployeeSchedule, models.Q(employee_assignment_id__in=assignments))
-    attendance = select(AttendanceRecord, models.Q(schedule_id__in=schedules))
+    attendance = select(AttendanceRecord, models.Q(schedule_id__in=schedules), "leave_request_id")
     select(AttendanceEvent, models.Q(attendance_record_id__in=attendance))
     # Self-service logs belong to the attempted employee. For other logs, retain
     # the existing biometric employee and schedule ownership rules.
@@ -200,6 +200,12 @@ def execute_plan(plan):
         if model._base_manager.filter(pk__in=ids).update(**{field: None}) != len(ids):
             raise ValidationError("Retained reference set changed.")
     deleted = {}
+    # Both owned rows are being deleted. Break the protected link before
+    # deleting requests, which can themselves reference attendance records.
+    AttendanceRecord.objects.filter(
+        pk__in=plan["owned"][AttendanceRecord],
+        leave_request_id__in=plan["owned"][EmployeeRequest],
+    ).update(leave_request=None)
     for model, ids in plan["owned"].items():
         if ids:
             # QuerySet deletion skips the certification instance's unconditional file callback.

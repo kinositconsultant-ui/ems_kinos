@@ -395,6 +395,22 @@ class EmployeeSchedule(models.Model):
         return f"{self.employee.employee_id} \u2014 {self.employee.full_name}"
 
     @property
+    def schedule_status_label(self):
+        from employee_requests.models import EmployeeRequest
+
+        if self.status == self.Status.CANCELLED and not self.cancelled_by_holiday_id:
+            record = getattr(self, "attendance_record", None)
+            if record and record.status == AttendanceRecord.Status.ON_LEAVE and record.leave_type_name:
+                request = record.leave_request
+                if (
+                    request and request.request_type == EmployeeRequest.RequestType.LEAVE
+                    and request.status == EmployeeRequest.Status.APPROVED
+                    and request.schedule_processed_at is not None
+                ):
+                    return record.attendance_status_label
+        return self.get_status_display()
+
+    @property
     def assignment_label(self):
         return assignment_position_label(self.employee_assignment)
 
@@ -704,6 +720,16 @@ class AttendanceRecord(models.Model):
         AttendancePolicy, on_delete=models.PROTECT, null=True, blank=True, related_name="attendance_records",
         help_text="Policy in force at the first event; later policy changes never recalculate this record.",
     )
+    leave_request = models.ForeignKey(
+        "employee_requests.EmployeeRequest", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="processed_leave_attendance",
+    )
+    leave_type = models.ForeignKey(
+        "employee_requests.LeaveType", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="processed_attendance",
+    )
+    leave_type_code = models.CharField(max_length=30, blank=True)
+    leave_type_name = models.CharField(max_length=100, blank=True)
     first_check_in_at = models.DateTimeField(null=True, blank=True)
     last_check_out_at = models.DateTimeField(null=True, blank=True)
     total_work_minutes = models.PositiveIntegerField(default=0)
@@ -770,13 +796,19 @@ class AttendanceRecord(models.Model):
         return any(kind not in events for kind in SEQUENCE)
 
     @property
+    def attendance_status_label(self):
+        if self.status == self.Status.ON_LEAVE and self.leave_type_name:
+            return self.leave_type_name
+        return self.get_status_display()
+
+    @property
     def completeness_label(self):
         """Short label combining presence and completeness for display."""
         if not self.is_present:
-            return self.get_status_display()
+            return self.attendance_status_label
         if self.is_incomplete:
             return "Present (Incomplete)"
-        return self.get_status_display()
+        return self.attendance_status_label
 
     def __str__(self):
         return f"{self.employee.employee_id} — {self.schedule.work_date} — {self.status}"

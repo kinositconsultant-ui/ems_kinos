@@ -36,18 +36,28 @@ def format_assignment_label(assignment):
     )
 
 
-def eligible_assignments(offices, today=None):
+def eligible_assignments(offices, today=None, *, user=None):
     """Assignments HR may schedule: active employee, assignment not yet ended, office in scope.
 
     Shared by the form and the preview endpoint so both enforce the same rule.
     """
     today = today or timezone.localdate()
-    return EmployeeAssignment.objects.filter(
+    queryset = EmployeeAssignment.objects.filter(
         employee__employment_status=Employee.EmploymentStatus.ACTIVE,
         position__office__in=offices,
     ).filter(Q(end_date__isnull=True) | Q(end_date__gte=today)).filter(
         Q(employee__contract_end_date__isnull=True) | Q(employee__contract_end_date__gte=today)
     )
+    if user is None:
+        return queryset
+    from core.permissions import is_employee_group_user, get_linked_employee, scope_organizational_queryset
+
+    if is_employee_group_user(user):
+        return queryset.filter(employee=get_linked_employee(user))
+    return scope_organizational_queryset(
+        user, queryset, "position__office_id", "position__department_id"
+    )
+
 
 
 def eligible_shifts(offices):
@@ -199,7 +209,7 @@ class ShiftForm(AttendanceModelForm):
             self.fields["office"].disabled = True
             self.fields["office"].help_text = "Locked: this shift is already used by schedules."
 
-        assignments = eligible_assignments(offices)
+        assignments = eligible_assignments(offices, user=user)
         self.fields["target_assignment_mode"].required = False
         self.fields["target_assignments"].widget = OfficeAwareSelectMultiple(
             office_map={a.pk: a.position.office_id for a in assignments},
@@ -339,7 +349,7 @@ class EmployeeScheduleForm(AttendanceModelForm):
         no_office = not self.selected_office_id
 
         # Employee choices: eligible assignments, plus the saved one when editing (history is kept).
-        valid_assignments = eligible_assignments(offices, today)
+        valid_assignments = eligible_assignments(offices, today, user=user)
         assignments = valid_assignments
         valid_assignment_ids = set()
         if editing:
@@ -576,38 +586,16 @@ class HolidayForm(AttendanceModelForm):
 
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self._staff_hr_office = None
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(user):
-            self._staff_hr_office = resolve_staff_hr_office(user)
-            if self._staff_hr_office is not None:
-                self.fields["office"].queryset = Office.objects.filter(pk=self._staff_hr_office.pk)
-                self.fields["office"].initial = self._staff_hr_office
-                self.fields["office"].required = True
-                # Branch-scoped Staff HR cannot create/modify holidays that affect all offices.
-                choices = [(v, l) for v, l in self.fields["holiday_type"].choices if v == Holiday.HolidayType.OFFICE]
-                if choices:
-                    self.fields["holiday_type"].choices = choices
-                    self.fields["holiday_type"].initial = Holiday.HolidayType.OFFICE
-                self.fields["holiday_type"].help_text = (
-                    "Branch-scoped Staff HR may manage office-specific holidays for their authorized branch only. "
-                    "National and Institution holidays affect other offices and are not available here."
-                )
-            else:
-                self.fields["office"].queryset = Office.objects.none()
-        elif user is not None:
-            self.fields["office"].queryset = offices_for_user(user)
+        if user is None:
+            return
+        from core.permissions import organizational_offices
 
-    def clean(self):
-        cleaned = super().clean()
-        if self._staff_hr_office is not None:
-            office = cleaned.get("office")
-            htype = cleaned.get("holiday_type")
-            if htype != Holiday.HolidayType.OFFICE:
-                self.add_error("holiday_type", "Branch-scoped Staff HR may only manage office-specific holidays.")
-            if office is None or office.pk != self._staff_hr_office.pk:
-                self.add_error("office", "Select your authorized branch office.")
-        return cleaned
+        self.fields["office"].queryset = offices_for_user(user)
+        if organizational_offices(user) is not None:
+            self.fields["office"].required = True
+            self.fields["office"].initial = self.fields["office"].queryset.first()
+            self.fields["holiday_type"].choices = [(Holiday.HolidayType.OFFICE, Holiday.HolidayType.OFFICE.label)]
+            self.fields["holiday_type"].initial = Holiday.HolidayType.OFFICE
 
 
 class AttendancePolicyForm(AttendanceModelForm):
@@ -649,31 +637,14 @@ class AttendancePolicyForm(AttendanceModelForm):
 
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self._staff_hr_office = None
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(user):
-            self._staff_hr_office = resolve_staff_hr_office(user)
-            if self._staff_hr_office is not None:
-                self.fields["office"].queryset = Office.objects.filter(pk=self._staff_hr_office.pk)
-                self.fields["office"].initial = self._staff_hr_office
-                self.fields["office"].required = True
-                self.fields["office"].label = "Office"
-                self.fields["office"].help_text = (
-                    "Branch-scoped Staff HR may manage policies for their authorized branch only. "
-                    "Institution-wide policies affect all offices and are not available here."
-                )
-            else:
-                self.fields["office"].queryset = Office.objects.none()
-        elif user is not None:
-            self.fields["office"].queryset = offices_for_user(user)
+        if user is None:
+            return
+        from core.permissions import organizational_offices
 
-    def clean(self):
-        cleaned = super().clean()
-        if self._staff_hr_office is not None:
-            office = cleaned.get("office")
-            if office is None or office.pk != self._staff_hr_office.pk:
-                self.add_error("office", "Select your authorized branch office.")
-        return cleaned
+        self.fields["office"].queryset = offices_for_user(user)
+        if organizational_offices(user) is not None:
+            self.fields["office"].required = True
+            self.fields["office"].initial = self.fields["office"].queryset.first()
 
 
 class AttendanceDeviceForm(AttendanceModelForm):
@@ -761,89 +732,31 @@ class AttendanceReportFilterForm(forms.Form):
         self.user = kwargs.pop("user", None)
         super().__init__(*args, **kwargs)
         from core.permissions import (
-            DIRECTOR_GROUP, XEFE_GROUP,
-            is_branch_hr_user, is_employee_group_user, is_executive_institution_user, is_hr_user,
-            resolve_branch_hr_office, resolve_director_office, resolve_executive_institution_scope,
-            resolve_hr_office, resolve_xefe_assignment, user_has_exact_group,
+            is_employee_group_user, is_executive_institution_user, is_it_admin_user,
+            is_xefe_user, organizational_offices, scope_employees, scope_organizational_queryset,
         )
+
         user = self.user
-        today = timezone.localdate()
-        if not getattr(user, "is_authenticated", False):
-            for f in ("office", "department", "employee"):
-                self.fields[f].queryset = self.fields[f].queryset.none()
-            return
-        # Executive institution reporting: all authorized-institution offices/departments
-        # as filter choices (narrowing only); report/export queryset is separately scoped.
-        if is_executive_institution_user(user):
-            scope, _err = resolve_executive_institution_scope(user)
-            if scope is None:
-                for f in ("office", "department", "employee"):
-                    self.fields[f].queryset = self.fields[f].queryset.none()
-                return
-            self.fields["office"].queryset = scope["offices_qs"]
-            self.fields["department"].queryset = Department.objects.filter(
-                office__in=scope["offices_qs"], is_active=True
-            ).select_related("office").order_by("office__office_name", "department_name")
-            emp_qs = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
-            active_asn = Q(assignments__is_primary=True, assignments__start_date__lte=today) & (Q(assignments__end_date__isnull=True) | Q(assignments__end_date__gte=today))
-            active_asn &= (Q(contract_end_date__isnull=True) | Q(contract_end_date__gte=today))
-            emp_qs = emp_qs.filter(active_asn, assignments__position__office__in=scope["offices_qs"])
-            self.fields["employee"].queryset = emp_qs.distinct().order_by("employee_id")
-            return
         if is_employee_group_user(user):
-            self.fields.pop("office", None); self.fields.pop("department", None); self.fields.pop("employee", None)
+            for field in ("office", "department", "employee"):
+                self.fields.pop(field)
             return
-        office = dept = None
-        if user_has_exact_group(user, XEFE_GROUP):
-            a = resolve_xefe_assignment(user)
-            if a is None:
-                for f in ("office", "department", "employee"):
-                    self.fields[f].queryset = self.fields[f].queryset.none()
-                return
-            office, dept = a.position.office, a.position.department
-        elif user_has_exact_group(user, DIRECTOR_GROUP):
-            office = resolve_director_office(user)
-            if office is None:
-                for f in ("office", "department", "employee"):
-                    self.fields[f].queryset = self.fields[f].queryset.none()
-                return
-        elif is_branch_hr_user(user):
-            office = resolve_branch_hr_office(user)
-            if office is None:
-                for f in ("office", "department", "employee"):
-                    self.fields[f].queryset = self.fields[f].queryset.none()
-                return
-        elif is_hr_user(user):
-            office = resolve_hr_office(user)
-            if office is None:
-                for f in ("office", "department", "employee"):
-                    self.fields[f].queryset = self.fields[f].queryset.none()
-                return
-
-        emp_qs = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
-        active_asn = Q(assignments__is_primary=True, assignments__start_date__lte=today) & (Q(assignments__end_date__isnull=True) | Q(assignments__end_date__gte=today))
-        active_asn &= (Q(contract_end_date__isnull=True) | Q(contract_end_date__gte=today))
-        if office is not None and not getattr(user, "is_superuser", False):
-            self.fields["office"].queryset = Office.objects.filter(pk=office.pk)
-            self.fields["office"].initial = office.pk
-            dept_qs = Department.objects.filter(office=office, is_active=True)
-            if dept is not None:
-                dept_qs = dept_qs.filter(pk=dept.pk)
-                self.fields["department"].initial = dept.pk
-            self.fields["department"].queryset = dept_qs.order_by("department_name")
-            emp_qs = emp_qs.filter(active_asn, assignments__position__office=office)
-            if dept is not None:
-                emp_qs = emp_qs.filter(assignments__position__department=dept)
-            self.fields["employee"].queryset = emp_qs.distinct().order_by("employee_id")
-            # hide office selector for branch-scoped users (scope is fixed server-side anyway)
-            self.fields.pop("office", None)
-            if dept is not None:
-                self.fields.pop("department", None)
-            return
-
-        self.fields["office"].queryset = Office.objects.order_by("office_name")
-        self.fields["department"].queryset = Department.objects.filter(is_active=True).select_related("office").order_by("office__office_name", "department_name")
-        self.fields["employee"].queryset = emp_qs.order_by("employee_id")
+        offices = organizational_offices(user)
+        if offices is None and not (user.is_superuser or is_it_admin_user(user)):
+            offices = Office.objects.none()
+        self.fields["office"].queryset = offices if offices is not None else Office.objects.all()
+        self.fields["department"].queryset = scope_organizational_queryset(
+            user, Department.objects.filter(is_active=True).select_related("office"), "office_id", "pk"
+        )
+        active_employees = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
+        self.fields["employee"].queryset = scope_employees(user, active_employees).order_by("employee_id")
+        if offices is not None and not offices.exists():
+            for field in ("department", "employee"):
+                self.fields[field].queryset = self.fields[field].queryset.none()
+        if offices is not None and not is_executive_institution_user(user):
+            self.fields.pop("office")
+        if is_xefe_user(user) and not is_executive_institution_user(user):
+            self.fields.pop("department")
 
     def clean(self):
         cleaned = super().clean()

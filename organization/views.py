@@ -13,30 +13,62 @@ from django.views.generic import CreateView, DetailView, ListView, UpdateView
 
 from audittrail.models import AuditLog
 from audittrail.services import log_action
-from core.permissions import require_office_scoped_admin
+from core.permissions import (
+    has_organizational_scope, parse_record_id, require_office_scoped_admin, scope_organizational_queryset,
+)
 from .forms import DepartmentForm, InstitutionProfileForm, OfficeForm, PositionForm
 from .models import Department, InstitutionProfile, Office, Position
+
+
+def scope_registry(user, queryset):
+    lookups = {
+        Office: ("pk",),
+        Department: ("office_id", "pk"),
+        Position: ("office_id", "department_id"),
+    }
+    fields = lookups.get(queryset.model)
+    return scope_organizational_queryset(user, queryset, *fields) if fields else queryset
+
+
+def registry_write_error(user, model, *, creating=False):
+    from core.permissions import (
+        is_employee_group_user, is_executive_institution_user, is_it_admin_user, is_staff_hr_user,
+        is_xefe_user, organizational_offices,
+    )
+
+    if is_employee_group_user(user):
+        return "Employee self-service does not include organization management."
+    if is_executive_institution_user(user) and not is_it_admin_user(user):
+        return "Institution reporting access is read-only."
+    if is_staff_hr_user(user) and model in (Office, InstitutionProfile):
+        return "Global organization records are read-only for Staff HR."
+    if is_xefe_user(user) and (model is Office or (model is Department and creating)):
+        return "This action is outside your department scope."
+    if model is Office and creating and organizational_offices(user) is not None:
+        return "Creating a branch requires institution-wide access."
+    if not has_organizational_scope(user):
+        return "Ask an administrator to verify your role group and authorized placement."
+    return None
 
 
 class OrganizationPermissionMixin(LoginRequiredMixin, PermissionRequiredMixin):
     raise_exception = True
 
-    def dispatch(self, request, *args, **kwargs):
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(request.user):
-            if resolve_staff_hr_office(request.user) is None:
-                raise PermissionDenied("Staff HR branch could not be resolved.")
-            # Branch-scoped Staff HR may perform authorized operations on
-            # branch-owned records (Department/Position) via their existing
-            # permissions; views enforce object/office scope. Global/shared
-            # org structures (Office/InstitutionProfile) remain read-only.
-            if request.method not in ("GET", "HEAD", "OPTIONS"):
-                model = getattr(getattr(self, "model", None), "_meta", None)
-                model_name = getattr(model, "model_name", "")
-                if model_name in {"office", "institutionprofile"}:
-                    raise PermissionDenied("Global organization records are read-only for Staff HR.")
-        return super().dispatch(request, *args, **kwargs)
+    def get_queryset(self):
+        return scope_registry(self.request.user, super().get_queryset())
 
+    def dispatch(self, request, *args, **kwargs):
+        from core.permissions import is_staff_hr_user, staff_hr_scope
+
+        if is_staff_hr_user(request.user):
+            office, reason = staff_hr_scope(request.user)
+            if office is None:
+                raise PermissionDenied(reason)
+        if isinstance(self, (CreateView, UpdateView)) or request.method not in ("GET", "HEAD", "OPTIONS"):
+            reason = registry_write_error(request.user, self.model, creating=isinstance(self, CreateView))
+            if reason:
+                raise PermissionDenied(reason)
+        return super().dispatch(request, *args, **kwargs)
 
 
 class RegistryListView(OrganizationPermissionMixin, ListView):
@@ -63,88 +95,23 @@ class RegistryListView(OrganizationPermissionMixin, ListView):
             for field in self.search_fields:
                 search |= Q(**{f"{field}__icontains": query})
             queryset = queryset.filter(search)
-        from core.permissions import (
-            is_employee_group_user,
-            is_branch_hr_user,
-            resolve_employee_assignment,
-            resolve_branch_hr_office,
-        )
-
-        hr_office = resolve_branch_hr_office(self.request.user) if is_branch_hr_user(self.request.user) else None
-        for field, _label, _choices in self.filter_fields:
-            if is_employee_group_user(self.request.user) and field in {
-                "office_id", "department_id", "employee_id", "position_id",
-            }:
+        for field, _label, choices in self.filter_fields:
+            value = self.request.GET.get(field)
+            if not value:
                 continue
-            if is_branch_hr_user(self.request.user) and field == "office_id":
-                queryset = queryset.filter(office=hr_office) if hr_office is not None else queryset.none()
-                continue
-            value = self.request.GET.get(field, "")
-            if value:
-                if is_branch_hr_user(self.request.user) and hr_office is not None and field == "department_id":
-                    if not Department.objects.filter(pk=value, office=hr_office).exists():
-                        continue
-                if is_branch_hr_user(self.request.user) and hr_office is not None and field == "position_id":
-                    if not Position.objects.filter(pk=value, office=hr_office).exists():
-                        continue
-                queryset = queryset.filter(**{field: value})
-        # HR branch scoping by model.
-        if is_branch_hr_user(self.request.user):
-            if hr_office is None:
-                return self.model.objects.none()
-            model_name = self.model.__name__
-            if model_name == "Office":
-                queryset = queryset.filter(pk=hr_office.pk)
-            elif model_name in ("Department", "Position"):
-                queryset = queryset.filter(office=hr_office)
-            elif model_name == "InstitutionProfile":
-                pass  # shared/read-only; no office scoping
-        if is_employee_group_user(self.request.user):
-            employee_assignment = resolve_employee_assignment(self.request.user)
-            if employee_assignment is None:
-                return self.model.objects.none()
-            office = employee_assignment.position.office
-            model_name = self.model.__name__
-            if model_name == "Office":
-                queryset = queryset.filter(pk=office.pk)
-            elif model_name in ("Department", "Position"):
-                queryset = queryset.filter(office=office)
-        # Director / Xefe scoping (non-superuser, non-IT Admin).
-        from core.permissions import (
-            is_director_user,
-            is_xefe_user,
-            resolve_director_office,
-            resolve_xefe_assignment,
-        )
-        director_only = is_director_user(self.request.user)
-        xefe_only = is_xefe_user(self.request.user)
-        if director_only or xefe_only:
-            model_name = self.model.__name__
-            if model_name in ("Office", "Department", "Position"):
-                if director_only:
-                    office = resolve_director_office(self.request.user)
-                    if office is None:
-                        return self.model.objects.none()
-                    if model_name == "Office":
-                        queryset = queryset.filter(pk=office.pk)
-                    else:
-                        queryset = queryset.filter(office=office)
-                else:
-                    assignment = resolve_xefe_assignment(self.request.user)
-                    if assignment is None:
-                        return self.model.objects.none()
-                    office = assignment.position.office
-                    department = assignment.position.department
-                    if model_name == "Office":
-                        queryset = queryset.filter(pk=office.pk)
-                    elif model_name == "Department":
-                        queryset = queryset.filter(office=office)
-                    elif model_name == "Position":
-                        queryset = queryset.filter(office=office, department=department)
+            if field.endswith("_id"):
+                value = parse_record_id(value)
+                if value is None:
+                    return queryset.none()
+                related = self.model._meta.get_field(field.removesuffix("_id")).related_model
+                if not scope_registry(self.request.user, related.objects.filter(pk=value)).exists():
+                    return queryset.none()
+            elif not callable(choices) and not any(str(key) == value for key, _ in choices):
+                return queryset.none()
+            queryset = queryset.filter(**{field: value})
         return queryset
 
-    @staticmethod
-    def display_value(obj, field):
+    def display_value(self, obj, field):
         value = obj
         for part in field.split("__"):
             if value is None:
@@ -152,6 +119,9 @@ class RegistryListView(OrganizationPermissionMixin, ListView):
             value = getattr(value, part, None)
         if value is None or value == "":
             return "—"
+        if field in {"parent_office", "parent_department", "reports_to_position"}:
+            if not scope_registry(self.request.user, type(value).objects.filter(pk=value.pk)).exists():
+                return "?"
         if field.endswith("_id"):
             return value
         if "__" not in field and hasattr(obj, f"get_{field}_display"):
@@ -171,6 +141,7 @@ class RegistryListView(OrganizationPermissionMixin, ListView):
         context["create_url"] = reverse(self.create_route) if self.create_route else None
         context["can_create"] = (
             bool(self.create_permission)
+            and registry_write_error(self.request.user, self.model, creating=True) is None
             and self.request.user.has_perm(self.create_permission)
         )
         context["search_query"] = self.request.GET.get("q", "")
@@ -189,7 +160,11 @@ class RegistryListView(OrganizationPermissionMixin, ListView):
                 "name": field,
                 "label": label,
                 "value": self.request.GET.get(field, ""),
-                "choices": choices() if callable(choices) else choices,
+                "choices": (
+                    scope_registry(self.request.user, Office.objects.order_by("office_name"))
+                    .values_list("pk", "office_name")
+                    if field == "office_id" else choices() if callable(choices) else choices
+                ),
             }
             for field, label, choices in self.filter_fields
             if field not in removed_names
@@ -199,15 +174,18 @@ class RegistryListView(OrganizationPermissionMixin, ListView):
             )
             and not (is_branch_hr_user(self.request.user) and field == "office_id")
         ]
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(self.request.user):
-            office = resolve_staff_hr_office(self.request.user)
-            for item in context["filters"]:
-                if item["name"] == "department_id":
-                    item["choices"] = Department.objects.filter(office=office).values_list("pk", "department_name")
-                elif item["name"] == "position_id":
-                    item["choices"] = Position.objects.filter(office=office).values_list("pk", "position_title")
-            context["can_create"] = False
+        for item in context["filters"]:
+            if self.model is Office and item["name"] == "municipality":
+                municipalities = scope_registry(self.request.user, Office.objects.all()).exclude(municipality="")
+                item["choices"] = municipalities.order_by("municipality").values_list(
+                    "municipality", "municipality"
+                ).distinct()
+            if item["name"] in {"department_id", "parent_department_id"}:
+                item["choices"] = scope_registry(
+                    self.request.user, Department.objects.order_by("department_name")
+                ).values_list("pk", "department_name")
+            if item["value"] and not any(str(pk) == item["value"] for pk, _ in item["choices"]):
+                item["value"] = ""
         context["table_rows"] = [
             {
                 "object": obj,
@@ -262,44 +240,11 @@ class RegistryDetailView(OrganizationPermissionMixin, DetailView):
     delete_route = ""
     deactivate_route = ""
 
-    def get_queryset(self):
-        queryset = super().get_queryset()
-        from core.permissions import (
-            is_employee_group_user,
-            is_branch_hr_user,
-            resolve_employee_assignment,
-            resolve_branch_hr_office,
-        )
-
-        if is_employee_group_user(self.request.user):
-            assignment = resolve_employee_assignment(self.request.user)
-            if assignment is None:
-                return self.model.objects.none()
-            office = assignment.position.office
-            model_name = self.model.__name__
-            if model_name == "Office":
-                return queryset.filter(pk=office.pk)
-            if model_name in ("Department", "Position"):
-                return queryset.filter(office=office)
-            return queryset
-
-        if not is_branch_hr_user(self.request.user):
-            return queryset
-        hr_office = resolve_branch_hr_office(self.request.user)
-        if hr_office is None:
-            return self.model.objects.none()
-        model_name = self.model.__name__
-        if model_name == "Office":
-            return queryset.filter(pk=hr_office.pk)
-        if model_name in ("Department", "Position"):
-            return queryset.filter(office=hr_office)
-        return queryset
-
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         obj = self.object
         context["details"] = [
-            (label, RegistryListView.display_value(obj, field))
+            (label, RegistryListView.display_value(self, obj, field))
             for label, field in self.detail_fields
         ]
         context["edit_url"] = (
@@ -307,11 +252,9 @@ class RegistryDetailView(OrganizationPermissionMixin, DetailView):
         )
         context["can_edit"] = (
             bool(self.edit_route)
+            and registry_write_error(self.request.user, self.model) is None
             and self.request.user.has_perm(self.permission_required.replace("view_", "change_"))
         )
-        from core.permissions import is_staff_hr_user
-        if is_staff_hr_user(self.request.user):
-            context["can_edit"] = False
         context["delete_url"] = (
             reverse(self.delete_route, args=[obj.pk]) if self.delete_route else None
         )
@@ -857,7 +800,7 @@ class PositionListView(RegistryListView):
     )
 
     def get_queryset(self):
-        return super().get_queryset().select_related("office", "department", "reports_to_position")
+        return super().get_queryset().select_related("office", "department", "reports_to_position").order_by("position_title", "pk")
 
 
 class PositionDetailView(RegistryDetailView):

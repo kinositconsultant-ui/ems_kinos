@@ -8,7 +8,7 @@
     <section class="card border-0 shadow-sm">
         <div class="card-header bg-transparent border-0 pt-4 px-4">
             <h1 class="h4 fw-semibold mb-1">{{ page_title }}</h1>
-            <p class="text-body-secondary mb-0">Execute the Director's decision for approved requests in your authorized branch. This workspace does not approve or reject requests.</p>
+            <p class="text-body-secondary mb-0">Process approved requests in your authorized branch.</p>
             <ul class="nav nav-tabs mt-3" role="tablist">
                 <li class="nav-item"><a class="nav-link {% if is_waiting %}active{% endif %}" href="{% url 'employee_requests:schedule-processing-waiting' %}">Waiting for Processing <span class="badge text-bg-warning ms-1">{{ waiting_count }}</span></a></li>
                 <li class="nav-item"><a class="nav-link {% if not is_waiting %}active{% endif %}" href="{% url 'employee_requests:schedule-processing-processed' %}">Processed <span class="badge text-bg-secondary ms-1">{{ processed_count }}</span></a></li>
@@ -17,7 +17,7 @@
         <div class="card-body px-4">
             <p class="small text-body-secondary">{{ page_obj.paginator.count }} record{{ page_obj.paginator.count|pluralize }} in {{ processing_state|capfirst }}</p>
             {% if requests %}
-                <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th>Request</th><th>Employee</th><th>Department</th><th>Type</th><th>Duration</th><th>Requested dates</th><th>Director decision</th><th>Processing</th><th>Action</th></tr></thead><tbody>
+                <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th>Request</th><th>Employee</th><th>Department</th><th>Type</th><th>Duration</th><th>Requested dates</th><th>Final decision</th><th>Processing</th><th>Action</th></tr></thead><tbody>
                 {% for item in requests %}
                     <tr>
                         <td><a href="{% url 'employee_requests:request-detail' item.pk %}">{{ item.request_number }}</a></td>

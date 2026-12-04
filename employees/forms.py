@@ -2,7 +2,7 @@ from datetime import timedelta
 import logging
 
 from django import forms
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 from django.db.models import Q
@@ -167,6 +167,17 @@ class EmployeeForm(forms.ModelForm):
             self.fields["department"].queryset = Department.objects.filter(is_active=True, office=hr_office).select_related("office").order_by("department_name")
             self.fields["position"].queryset = Position.objects.filter(is_active=True, office=hr_office).select_related("office", "department").order_by("position_title")
 
+        if assigned_by is not None:
+            from core.permissions import scope_organizational_queryset
+
+            for name, office, department in (
+                ("office", "pk", None), ("department", "office_id", "pk"),
+                ("position", "office_id", "department_id"),
+            ):
+                self.fields[name].queryset = scope_organizational_queryset(
+                    assigned_by, self.fields[name].queryset, office, department
+                )
+
         if self.instance and self.instance.pk:
             current_assignment = (
                 self.instance.assignments.filter(is_primary=True, start_date__lte=timezone.localdate())
@@ -205,6 +216,8 @@ class EmployeeForm(forms.ModelForm):
             shift_queryset = Shift.objects.filter(
                 Q(pk__in=shift_queryset.values("pk")) | Q(pk=self.instance.automatic_schedule_shift_id)
             ).select_related("office")
+        if assigned_by is not None:
+            shift_queryset = scope_organizational_queryset(assigned_by, shift_queryset, "office_id")
         self.fields["automatic_schedule_shift"].queryset = shift_queryset.order_by("office__office_name", "start_time")
 
         for field in self.fields.values():
@@ -541,6 +554,13 @@ class EmployeeAssignmentForm(forms.ModelForm):
             ).distinct()
             # Also allow employees with no assignment (onboarding) ? For assignment create, employee already exists.
             self.fields["position"].queryset = Position.objects.filter(is_active=True, office=hr_office).select_related("office", "department")
+        if self.user is not None:
+            from core.permissions import scope_employees, scope_organizational_queryset
+
+            self.fields["employee"].queryset = scope_employees(self.user, self.fields["employee"].queryset)
+            self.fields["position"].queryset = scope_organizational_queryset(
+                self.user, self.fields["position"].queryset, "office_id", "department_id"
+            )
         self.fields["position"].queryset = self.fields["position"].queryset.select_related("office", "department")
         for field in self.fields.values():
             if isinstance(field.widget, forms.CheckboxInput):
@@ -706,21 +726,36 @@ EmployeeCertificationFormSet = inlineformset_factory(
     validate_max=True,
 )
 
+class BaseSelfServiceCertificationFormSet(BaseEmployeeCertificationFormSet):
+    # This formset is scoped to the signed-in employee's linked profile.
+    # Adding an own certificate does not require the administrative add permission.
+    can_add_certificates = True
+
+    def add_fields(self, form, index):
+        super().add_fields(form, index)
+        form.fields["id"].queryset = self.get_queryset()
+        if form.instance.pk and not self.can_change_certificates:
+            for field in EmployeeCertificationForm.Meta.fields:
+                form.fields[field].disabled = True
+
+    def clean(self):
+        for form in self.forms:
+            if not self._should_delete_form(form):
+                continue
+            if not self.can_delete_certificates:
+                raise PermissionDenied("You do not have permission to delete certificates.")
+            if not form.instance.pk or form.cleaned_data.get("id") != form.instance:
+                raise PermissionDenied("You can only delete one of your own certificates.")
+        super().clean()
+
+
 EmployeeSelfServiceCertificationFormSet = inlineformset_factory(
     Employee,
     EmployeeCertification,
     form=EmployeeCertificationForm,
-    formset=type(
-        "EmployeeSelfServiceCertificationFormSetBase",
-        (BaseEmployeeCertificationFormSet,),
-        {
-            "can_add_certificates": True,
-            "can_change_certificates": True,
-            "can_delete_certificates": False,
-        },
-    ),
+    formset=BaseSelfServiceCertificationFormSet,
     extra=0,
-    can_delete=False,
+    can_delete=True,
     max_num=25,
     validate_max=True,
 )

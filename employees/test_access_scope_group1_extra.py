@@ -214,7 +214,7 @@ class AccessScopeGroup1ExtraTests(TestCase):
         response = self.client.get(reverse("attendance:schedule-list"))
         self.assertEqual(response.status_code, 200)
         ids = {s.pk for s in response.context["items"]}
-        self.assertEqual(ids, {self.schedule_a.pk}, "Xefe jadwal hanya departemen yang dipimpin")
+        self.assertEqual(ids, {self.schedule_a.pk, self.schedule_transfer.pk})
         self.assertNotIn(self.schedule_a2, response.context["items"])
         self.assertNotIn(self.schedule_b, response.context["items"])
 
@@ -228,7 +228,7 @@ class AccessScopeGroup1ExtraTests(TestCase):
         shift_choices = dict(self._control_choices(response, "shift_id"))
         self.assertIn(self.shift_a.pk, shift_choices)
         self.assertNotIn(self.shift_b.pk, shift_choices, "Shift cabang lain tidak boleh dalam dropdown Xefe")
-        self.assertEqual(list(response.context["items"]), [self.schedule_a])
+        self.assertCountEqual(response.context["items"], [self.schedule_a, self.schedule_transfer])
 
     def test_xefe_schedule_detail_led_allowed_other_branch_denied(self):
         self.client.force_login(self.xefe)

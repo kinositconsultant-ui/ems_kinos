@@ -44,6 +44,7 @@ class ScheduleFormTestBase(ScheduleFixture, TestCase):
     def user_with(self, *codenames):
         self._user_count = getattr(self, "_user_count", 0) + 1
         user = get_user_model().objects.create_user("limited%d" % self._user_count, password="pw")
+        user.groups.add(Group.objects.get_or_create(name="IT Admin")[0])
         user.user_permissions.set(Permission.objects.filter(codename__in=codenames))
         self.client.force_login(user)
         return user

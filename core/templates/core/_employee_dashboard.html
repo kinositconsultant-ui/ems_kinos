@@ -67,9 +67,9 @@
                             <span class="emp-metric-label">Status Today</span>
                             <div class="mt-1">
                                 {% if today_record %}
-                                    {% with s=today_record.get_status_display|lower %}
+                                    {% with s=today_record.status %}
                                         <span class="nd-status {% if 'present' in s or 'on time' in s %}nd-status-present{% elif 'late' in s %}nd-status-late{% elif 'absent' in s %}nd-status-absent{% else %}nd-status-other{% endif %}">
-                                            {{ today_record.get_status_display }}
+                                            {{ today_record.attendance_status_label }}
                                         </span>
                                     {% endwith %}
                                 {% else %}
@@ -124,6 +124,7 @@
                                 {{ month_checked_in }} <span class="small text-muted fw-normal">/ {{ month_total }} days</span>
                             </div>
                             <span class="emp-metric-subtext">
+                                {% if month_on_leave %}{{ month_on_leave }} on leave · {% endif %}
                                 {% if month_late_count > 0 %}
                                     <span class="text-warning-emphasis"><i class="bi bi-clock me-1"></i>{{ month_late_count }} late</span>
                                 {% else %}
@@ -358,7 +359,7 @@
                                     <dd class="col-7">{{ employee.certifications|default:"—"|linebreaksbr }}</dd>
                                 </dl>
                                 {% if profile_certifications %}
-                                    <div class="pt-2 border-top">
+                                    <div id="uploaded-certificates" class="pt-2 border-top">
                                         <span class="emp-info-label d-block mb-1">Uploaded Certificates:</span>
                                         <ul class="list-group list-group-flush pt-1">
                                             {% for certification in profile_certifications %}
@@ -370,17 +371,24 @@
                                                             <span class="text-muted">· {{ certification.issuing_organization }}</span>
                                                         {% endif %}
                                                     </div>
-                                                    {% if certification.document_file %}
-                                                        <a class="btn btn-outline-primary btn-sm py-0 px-2 small flex-shrink-0" href="{% url 'employees:certification-download' certification.pk %}">
-                                                            <i class="bi bi-download me-1"></i>Download
-                                                        </a>
-                                                    {% endif %}
+                                                    <div class="d-flex flex-shrink-0 gap-1">
+                                                        {% if certification.document_file %}
+                                                            <a class="btn btn-outline-primary btn-sm py-0 px-2 small" href="{% url 'employees:certification-download' certification.pk %}">
+                                                                <i class="bi bi-download me-1"></i>Download
+                                                            </a>
+                                                        {% endif %}
+                                                        {% if can_delete_profile_certifications %}
+                                                            <a class="btn btn-outline-danger btn-sm py-0 px-2 small" href="{% url 'employees:certification-delete' certification.pk %}" aria-label="Delete certificate {{ certification.certificate_name }}">
+                                                                <i class="bi bi-trash me-1" aria-hidden="true"></i>Delete
+                                                            </a>
+                                                        {% endif %}
+                                                    </div>
                                                 </li>
                                             {% endfor %}
                                         </ul>
                                     </div>
                                 {% else %}
-                                    <p class="text-body-secondary small mb-0 pt-1">No qualification certificates recorded.</p>
+                                    <p id="uploaded-certificates" class="text-body-secondary small mb-0 pt-1">No qualification certificates recorded.</p>
                                 {% endif %}
                             </div>
                             <!-- Right Sub-column: Family & Emergency Contact -->

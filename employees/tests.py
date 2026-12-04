@@ -7,7 +7,7 @@ from io import BytesIO
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -110,28 +110,208 @@ class EmployeeSelfServiceTests(TestCase):
         self.assertIn(response.status_code, {403, 404})
 
     def test_employee_can_upload_owned_certificate(self):
+        self.employee_group.name = "Employess"
+        self.employee_group.save(update_fields=["name"])
+        self.employee_group.permissions.add(Permission.objects.get(codename="delete_employeecertification"))
+        self.assertFalse(self.user.has_perm("employees.add_employeecertification"))
+        self.assertFalse(self.user.has_perm("employees.change_employeecertification"))
+        profile_url = reverse("employees:employee-self-service-profile")
+        page = self.client.get(profile_url)
+        self.assertContains(page, 'id="add-certificate"')
+        self.assertContains(page, 'id="certificate-empty-form"')
+        self.assertContains(page, 'name="certs-__prefix__-document_file"')
         data = self.profile_post_data(
             **{
                 "certs-TOTAL_FORMS": "1",
                 "certs-INITIAL_FORMS": "0",
                 "certs-0-certificate_name": "Python Certificate",
                 "certs-0-issuing_organization": "Training Institute",
-                "certs-0-certificate_number": "",
-                "certs-0-issue_date": "",
-                "certs-0-expiry_date": "",
-                "certs-0-notes": "",
+                "certs-0-certificate_number": "TR-100",
+                "certs-0-issue_date": "2025-01-01",
+                "certs-0-expiry_date": "2030-01-01",
+                "certs-0-notes": "Completed the course",
                 "certs-0-document_file": SimpleUploadedFile(
                     "certificate.pdf", b"%PDF-1.4\nsample", content_type="application/pdf"
                 ),
             },
         )
-        response = self.client.post(
-            reverse("employees:employee-self-service-profile"), data
-        )
+        response = self.client.post(profile_url, data)
         self.assertRedirects(response, reverse("dashboard"))
         certificate = EmployeeCertification.objects.get(certificate_name="Python Certificate")
         self.assertEqual(certificate.employee_id, self.employee.pk)
-        self.assertTrue(certificate.document_file.name)
+        self.assertEqual(certificate.issuing_organization, "Training Institute")
+        self.assertEqual(certificate.certificate_number, "TR-100")
+        self.assertEqual(certificate.issue_date, date(2025, 1, 1))
+        self.assertEqual(certificate.expiry_date, date(2030, 1, 1))
+        self.assertEqual(certificate.notes, "Completed the course")
+        with certificate.document_file.open("rb") as document:
+            self.assertEqual(document.read(), b"%PDF-1.4\nsample")
+
+        followup = self.profile_post_data(**{
+            "certs-TOTAL_FORMS": "2",
+            "certs-INITIAL_FORMS": "1",
+            "certs-0-id": certificate.pk,
+            "certs-0-certificate_name": "Attempted replacement",
+            "certs-1-certificate_name": "Second certificate",
+            "certs-1-document_file": SimpleUploadedFile("second.pdf", b"%PDF-1.4\nsecond"),
+        })
+        self.assertRedirects(self.client.post(profile_url, followup), reverse("dashboard"))
+        certificate.refresh_from_db()
+        self.assertEqual(certificate.certificate_name, "Python Certificate")
+        page = self.client.get(profile_url)
+        self.assertContains(page, "certificate.pdf")
+        self.assertContains(page, "second.pdf")
+        self.assertEqual(self.employee.employee_certifications.count(), 2)
+
+    def test_employee_cannot_add_certificate_to_another_profile(self):
+        response = self.client.post(
+            reverse("employees:employee-self-service-profile"),
+            self.profile_post_data(**{
+                "certs-TOTAL_FORMS": "1",
+                "certs-0-certificate_name": "Foreign certificate",
+                "certs-0-employee": self.other_employee.pk,
+                "certs-0-document_file": SimpleUploadedFile("foreign.pdf", b"%PDF-1.4\nforeign"),
+            }),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("employee", response.context["cert_formset"].forms[0].errors)
+        self.assertFalse(EmployeeCertification.objects.exists())
+
+
+    def test_group_editor_changes_live_certificate_deletion_permission(self):
+        admin = get_user_model().objects.create_superuser(username="certificate-group-editor")
+        administrator = Client()
+        administrator.force_login(admin)
+        edit_url = reverse("group-update", args=[self.employee_group.pk])
+        profile_url = reverse("employees:employee-self-service-profile")
+        grant = Permission.objects.get(content_type__app_label="employees", codename="delete_employeecertification")
+        attendance_grant = Permission.objects.get(
+            content_type__app_label="attendance", codename="view_attendancerecord"
+        )
+        history_url = reverse("attendance:history")
+        own = EmployeeCertification.objects.create(employee=self.employee, certificate_name="Own certificate")
+        kept = EmployeeCertification.objects.create(employee=self.employee, certificate_name="Kept certificate")
+        foreign = EmployeeCertification.objects.create(employee=self.other_employee, certificate_name="Foreign certificate")
+        sibling = get_user_model().objects.create_user(username="same-profile-account")
+        sibling.groups.add(Group.objects.create(name="Employess"))
+        UserEmployeeLink.objects.create(user=sibling, employee=self.employee)
+        sibling_client = Client()
+        sibling_client.force_login(sibling)
+
+        def edit_grant(enabled):
+            revision = administrator.get(edit_url).context["form"]["revision"].value()
+            changes = {"permissions": [grant.pk, attendance_grant.pk]} if enabled else {"empty_permissions": "on"}
+            response = administrator.post(edit_url, {"name": self.employee_group.name, "revision": revision, **changes})
+            self.assertEqual(response.status_code, 302)
+
+        def delete(cert):
+            return self.client.post(profile_url, self.profile_post_data(**{
+                "certs-TOTAL_FORMS": "1", "certs-INITIAL_FORMS": "1",
+                "certs-0-id": str(cert.pk), "certs-0-DELETE": "on",
+            }))
+
+        label = "Delete this certificate and its document"
+        session_key = self.client.session.session_key
+        self.assertNotContains(self.client.get(profile_url), label)
+        self.assertEqual(delete(own).status_code, 403)
+        self.assertEqual(self.client.get(history_url).status_code, 403)
+        edit_grant(True)
+        profile = self.client.get(profile_url)
+        self.assertContains(profile, label)
+        self.assertContains(profile, f'href="{history_url}"')
+        self.assertEqual(self.client.get(history_url).status_code, 200)
+        self.assertNotContains(sibling_client.get(profile_url), label)
+        self.assertEqual(delete(foreign).status_code, 403)
+        self.assertEqual(delete(own).status_code, 302)
+        self.assertFalse(EmployeeCertification.objects.filter(pk=own.pk).exists())
+        edit_grant(False)
+        profile = self.client.get(profile_url)
+        self.assertNotContains(profile, label)
+        self.assertNotContains(profile, f'href="{history_url}"')
+        self.assertEqual(self.client.get(history_url).status_code, 403)
+        self.assertEqual(delete(kept).status_code, 403)
+
+        supplemental = Group.objects.create(name="Supplemental feature")
+        supplemental.permissions.add(grant)
+        self.user.groups.add(supplemental)
+        self.assertContains(self.client.get(profile_url), label)
+        self.user.user_permissions.add(grant)
+        self.user.groups.remove(supplemental)
+        self.assertContains(self.client.get(profile_url), label)
+        self.user.user_permissions.remove(grant)
+        self.assertEqual(delete(kept).status_code, 403)
+        self.assertTrue(EmployeeCertification.objects.filter(pk=kept.pk).exists())
+        self.assertTrue(EmployeeCertification.objects.filter(pk=foreign.pk).exists())
+        self.assertEqual(self.client.session.session_key, session_key)
+
+
+    def test_dashboard_certificate_delete_tracks_group_editor_and_ownership(self):
+        administrator = Client()
+        administrator.force_login(get_user_model().objects.create_superuser(username="dashboard-group-editor"))
+        group_edit = reverse("group-update", args=[self.employee_group.pk])
+        permission = Permission.objects.get(
+            content_type__app_label="employees", codename="delete_employeecertification",
+        )
+        dashboard = reverse("dashboard")
+        owner = Client(enforce_csrf_checks=True)
+        owner.force_login(self.user)
+        session = owner.session.session_key
+
+        sibling = get_user_model().objects.create_user(username="dashboard-linked-account")
+        sibling.groups.add(Group.objects.create(name="Employess"))
+        UserEmployeeLink.objects.create(user=sibling, employee=self.employee)
+        sibling_client = Client()
+        sibling_client.force_login(sibling)
+
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            own = EmployeeCertification.objects.create(
+                employee=self.employee, certificate_name="Dashboard certificate",
+                document_file=SimpleUploadedFile("certificate.pdf", b"%PDF-1.4"),
+            )
+            retained = EmployeeCertification.objects.create(employee=self.employee, certificate_name="Retained")
+            foreign = EmployeeCertification.objects.create(employee=self.other_employee, certificate_name="Foreign")
+            delete_url = reverse("employees:certification-delete", args=[own.pk])
+            retained_url = reverse("employees:certification-delete", args=[retained.pk])
+            foreign_url = reverse("employees:certification-delete", args=[foreign.pk])
+            path = own.document_file.path
+
+            def save_grant(enabled):
+                revision = administrator.get(group_edit).context["form"]["revision"].value()
+                fields = {"permissions": [permission.pk]} if enabled else {"empty_permissions": "on"}
+                self.assertEqual(administrator.post(group_edit, {
+                    "name": self.employee_group.name, "revision": revision, **fields,
+                }).status_code, 302)
+
+            page = owner.get(dashboard)
+            self.assertContains(page, "Dashboard certificate")
+            self.assertNotContains(page, f'href="{delete_url}"')
+            save_grant(True)
+            page = owner.get(dashboard)
+            self.assertContains(page, f'href="{delete_url}"')
+            self.assertNotContains(page, f'href="{foreign_url}"')
+            self.assertNotContains(sibling_client.get(dashboard), f'href="{delete_url}"')
+            self.assertEqual(sibling_client.post(delete_url).status_code, 403)
+
+            confirmation = owner.get(delete_url)
+            self.assertContains(confirmation, "Dashboard certificate")
+            self.assertTrue(EmployeeCertification.objects.filter(pk=own.pk).exists())
+            self.assertEqual(owner.post(delete_url).status_code, 403)
+            csrf = {"csrfmiddlewaretoken": owner.cookies["csrftoken"].value}
+            self.assertEqual(owner.get(foreign_url).status_code, 404)
+            self.assertEqual(owner.post(foreign_url, csrf).status_code, 404)
+            with self.captureOnCommitCallbacks(execute=True):
+                result = owner.post(delete_url, csrf)
+                self.assertTrue(os.path.exists(path))
+            self.assertRedirects(result, dashboard + "#uploaded-certificates", fetch_redirect_response=False)
+            self.assertFalse(EmployeeCertification.objects.filter(pk=own.pk).exists())
+            self.assertFalse(os.path.exists(path))
+
+            save_grant(False)
+            self.assertNotContains(owner.get(dashboard), f'href="{retained_url}"')
+            self.assertEqual(owner.post(retained_url, csrf).status_code, 403)
+            self.assertTrue(EmployeeCertification.objects.filter(pk=retained.pk).exists())
+            self.assertTrue(EmployeeCertification.objects.filter(pk=foreign.pk).exists())
+            self.assertEqual(owner.session.session_key, session)
 
 
 class EmployeePageTests(TestCase):
@@ -783,6 +963,7 @@ class CertificationTests(EmployeeFormTestCase):
     def test_user_without_certificate_permissions_cannot_change_certificates(self):
         employee, cert = self._employee_with_certificate()
         editor = get_user_model().objects.create_user(username="editor")
+        editor.groups.add(Group.objects.get_or_create(name="IT Admin")[0])
         editor.user_permissions.add(*Permission.objects.filter(
             codename__in=["view_employee", "change_employee", "add_employeeassignment"]
         ))
@@ -799,6 +980,7 @@ class CertificationTests(EmployeeFormTestCase):
     def test_user_without_delete_permission_cannot_delete(self):
         employee, cert = self._employee_with_certificate()
         editor = get_user_model().objects.create_user(username="editor2")
+        editor.groups.add(Group.objects.get_or_create(name="IT Admin")[0])
         editor.user_permissions.add(*Permission.objects.filter(codename__in=[
             "view_employee", "change_employee", "view_employeecertification", "change_employeecertification",
             "add_employeecertification",

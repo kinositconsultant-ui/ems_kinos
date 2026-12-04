@@ -83,6 +83,32 @@ class EmployeePermanentDeletionTests(TransactionTestCase):
         )
         return assignment, schedule, attendance, request
 
+    def test_permanent_deletion_removes_processed_leave_and_preserves_leave_type(self):
+        _, _, position, shift = self.office_setup()
+        leave_type = LeaveType.objects.create(code="DELETE-LEAVE", name="Test Leave")
+        _, schedule, attendance, request = self.history(
+            self.employee, position, shift, self.admin, leave_type=leave_type,
+        )
+        EmployeeRequest.objects.filter(pk=request.pk).update(
+            request_type=EmployeeRequest.RequestType.LEAVE,
+            status=EmployeeRequest.Status.APPROVED,
+            schedule_processed_at=timezone.now(),
+        )
+        AttendanceRecord.objects.filter(pk=attendance.pk).update(
+            status=AttendanceRecord.Status.ON_LEAVE,
+            leave_request=request,
+            leave_type=leave_type,
+            leave_type_code=leave_type.code,
+            leave_type_name=leave_type.name,
+        )
+
+        preview = self.preview()
+        self.assertEqual(preview["blockers"], [])
+        self.assertEqual(self.submit(preview).status_code, 302)
+        for instance in (self.employee, schedule, attendance, request):
+            self.assertFalse(type(instance).objects.filter(pk=instance.pk).exists())
+        leave_type.refresh_from_db()
+
     def test_list_action_get_safety_and_csrf(self):
         self.assertContains(self.client.get(self.list_url), self.url)
         log = self.face_log(employee=self.employee)

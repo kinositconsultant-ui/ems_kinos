@@ -1,4 +1,8 @@
 from django.contrib import admin
+from django.db.models import Q
+
+from core.permissions import resolve_director_office, resolve_staff_hr_office, resolve_xefe_assignment
+
 from .models import LeaveType, EmployeeRequest, RequestApproval, Notification
 
 
@@ -23,6 +27,39 @@ class EmployeeRequestAdmin(admin.ModelAdmin):
     search_fields = ("request_number", "employee_assignment__employee__employee_id", "employee_assignment__employee__full_name")
     readonly_fields = ("submitted_at", "created_at", "updated_at")
 
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        if request.user.is_superuser:
+            return queryset
+        director_office = resolve_director_office(request.user)
+        xefe = resolve_xefe_assignment(request.user)
+        staff_office = resolve_staff_hr_office(request.user)
+        direct_scope = Q(pk__in=[])
+        if director_office:
+            direct_scope |= Q(branch=director_office)
+        if xefe:
+            direct_scope |= Q(
+                branch_id=xefe.position.office_id,
+                employee_assignment__position__office_id=xefe.position.office_id,
+                employee_assignment__position__department_id=xefe.position.department_id,
+            )
+        if staff_office:
+            direct_scope |= Q(branch=staff_office)
+        return queryset.filter(
+            ~Q(request_type__in=EmployeeRequest.DIRECT_HR_TYPES) | direct_scope
+        )
+
+    def has_change_permission(self, request, obj=None):
+        if obj and obj.request_type in EmployeeRequest.DIRECT_HR_TYPES and not request.user.is_superuser:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_add_permission(self, request):
+        return False
+
+    def get_readonly_fields(self, request, obj=None):
+        return (*super().get_readonly_fields(request, obj), "request_type")
+
     def has_delete_permission(self, request, obj=None):
         return False
 
@@ -33,6 +70,19 @@ class RequestApprovalAdmin(admin.ModelAdmin):
     list_filter = ("decision", "step_number")
     search_fields = ("request__request_number", "approver__username")
     readonly_fields = ("assigned_at",)
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        if not request.user.is_superuser:
+            queryset = queryset.exclude(request__request_type__in=EmployeeRequest.DIRECT_HR_TYPES)
+        return queryset
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "request" and not request.user.is_superuser:
+            kwargs["queryset"] = EmployeeRequest.objects.exclude(
+                request_type__in=EmployeeRequest.DIRECT_HR_TYPES,
+            )
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def has_delete_permission(self, request, obj=None):
         return False

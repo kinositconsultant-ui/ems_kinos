@@ -529,7 +529,7 @@ class EmployeeRequestWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             self.client.get(reverse("employee_requests:request-create")).status_code,
-            200,
+            403,
         )
         superuser.groups.add(self.xefe_group)
         response = self.client.get("/")

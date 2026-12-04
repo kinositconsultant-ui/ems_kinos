@@ -2,6 +2,7 @@
 
 from django import forms
 from django.db import models
+from django.utils import timezone
 
 from employees.models import EmployeeAssignment
 
@@ -107,6 +108,7 @@ class RequestForm(RequestBaseForm):
             "requested_check_in_at",
             "requested_check_out_at",
             "reason",
+            "travel_destination",
             "attachment",
         )
         labels = {
@@ -119,6 +121,7 @@ class RequestForm(RequestBaseForm):
             "requested_check_in_at": "Requested check-in",
             "requested_check_out_at": "Requested check-out",
             "reason": "Reason",
+            "travel_destination": "Travel destination",
             "attachment": "Supporting document",
         }
         widgets = {
@@ -133,8 +136,6 @@ class RequestForm(RequestBaseForm):
         self._employee = employee
         self._user = user
         super().__init__(*args, **kwargs)
-
-        from django.utils import timezone
 
         today = timezone.localdate()
         assignment_qs = EmployeeAssignment.objects.select_related(
@@ -187,7 +188,15 @@ class RequestForm(RequestBaseForm):
         if not request_category and request_type:
             request_category = self._category_for_request_type(request_type)
 
-        if request_category in REQUEST_TYPE_GROUPS:
+        if self.instance._state.adding:
+            self.fields["request_type"].choices = [
+                (value, label) for value, label in EmployeeRequest.RequestType.choices
+                if value in EmployeeRequest.SUBMITTABLE_TYPES
+            ]
+            self.fields.pop("request_category")
+            for field_name in ATTENDANCE_FIELDS:
+                self.fields.pop(field_name, None)
+        elif request_category in REQUEST_TYPE_GROUPS:
             allowed_types = REQUEST_TYPE_GROUPS[request_category]
             self.fields["request_type"].choices = [
                 (value, label)
@@ -195,7 +204,7 @@ class RequestForm(RequestBaseForm):
                 if value in allowed_types
             ]
 
-        if request_category:
+        if request_category and "request_category" in self.fields:
             self.fields["request_category"].initial = request_category
 
         if request_type in LEAVE_REQUEST_TYPES:
@@ -225,8 +234,11 @@ class RequestForm(RequestBaseForm):
             self.fields["attendance_record"].required = (
                 request_type == EmployeeRequest.RequestType.ATTENDANCE_CORRECTION
             )
-        self.fields["duration_type"].required = request_type in LEAVE_REQUEST_TYPES or (
-            request_type in ATTENDANCE_REQUEST_TYPES
+        if "duration_type" in self.fields:
+            self.fields["duration_type"].required = request_type in LEAVE_REQUEST_TYPES
+        self.fields["travel_destination"].required = (
+            request_type == EmployeeRequest.RequestType.BUSINESS_TRIP
+            and not (self.instance.pk and not self.instance.travel_destination)
         )
         self.fields["reason"].required = True
 
@@ -260,6 +272,39 @@ class RequestForm(RequestBaseForm):
     def clean(self):
         cleaned = super().clean()
         request_type = cleaned.get("request_type")
+        assignment = cleaned.get("employee_assignment")
+        record = cleaned.get("attendance_record")
+        start = cleaned.get("start_date")
+        end = cleaned.get("end_date")
+        check_in = cleaned.get("requested_check_in_at")
+        check_out = cleaned.get("requested_check_out_at")
+        if request_type != EmployeeRequest.RequestType.BUSINESS_TRIP:
+            cleaned["travel_destination"] = ""
+        else:
+            self.instance.duration_type = EmployeeRequest.DurationType.FULL_DAY
+        if request_type in ATTENDANCE_REQUEST_TYPES:
+            if record and assignment and (
+                record.schedule.employee_assignment_id != assignment.pk
+                or (start and end and not start <= record.schedule.work_date <= end)
+            ):
+                self.add_error("attendance_record", "Select an attendance record for this assignment and period.")
+            if request_type == EmployeeRequest.RequestType.ATTENDANCE_CORRECTION and not (check_in or check_out):
+                self.add_error("requested_check_in_at", "Enter at least one corrected timestamp.")
+            if request_type == EmployeeRequest.RequestType.OVERTIME and not (check_in and check_out):
+                self.add_error("requested_check_out_at", "Enter both ends of the requested overtime interval.")
+            overnight_end = None
+            if record and record.schedule.scheduled_end_at:
+                scheduled_end_date = timezone.localtime(record.schedule.scheduled_end_at).date()
+                if scheduled_end_date > record.schedule.work_date:
+                    overnight_end = scheduled_end_date
+            for field, timestamp in (
+                ("requested_check_in_at", check_in), ("requested_check_out_at", check_out),
+            ):
+                if not (timestamp and start and end):
+                    continue
+                timestamp_date = timezone.localtime(timestamp).date()
+                if not start <= timestamp_date <= end and timestamp_date != overnight_end:
+                    self.add_error(field, "The timestamp must fall within the requested period.")
         cleaned["request_category"] = cleaned.get("request_category") or self._category_for_request_type(
             request_type
         )

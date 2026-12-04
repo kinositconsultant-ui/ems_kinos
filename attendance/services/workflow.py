@@ -35,6 +35,7 @@ EVENT_COOLDOWN_SECONDS = 60
 # How long after the scheduled end an open session may still Check Out.
 # TODO(business decision): confirm this value with the institution.
 CHECKOUT_GRACE_MINUTES = 120
+AUTOMATIC_ABSENCE_NOTE = "Marked absent at attendance closing: no check-in recorded."
 
 
 class EventRejected(Exception):
@@ -405,6 +406,8 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
                 schedule__status=EmployeeSchedule.Status.SCHEDULED,
             )
             .exclude(status=AttendanceRecord.Status.INCOMPLETE)
+            .exclude(status=AttendanceRecord.Status.ON_LEAVE)
+            .filter(leave_request__isnull=True)
             .select_for_update()
             .select_related("schedule", "schedule__shift__office")
         )
@@ -457,7 +460,7 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
                             defaults={
                                 "status": AttendanceRecord.Status.ABSENT,
                                 "review_status": AttendanceRecord.ReviewStatus.NOT_REQUIRED,
-                                "remarks": "Marked absent at attendance closing: no check-in recorded.",
+                                "remarks": AUTOMATIC_ABSENCE_NOTE,
                             },
                         )
                         if created:
@@ -468,7 +471,7 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
                         # will be handled by a subsequent pass.
                         continue
                 continue
-            if record.first_check_in_at is not None:
+            if record.first_check_in_at is not None or record.leave_request_id:
                 continue  # already attended; handled above or complete
             if record.status in (
                 AttendanceRecord.Status.ON_LEAVE,
@@ -482,8 +485,8 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
             else:
                 # Re-check inside the transaction: a scan may have added a
                 # check-in since the queryset was evaluated.
-                record.refresh_from_db(fields=["status", "review_status", "first_check_in_at", "remarks"])
-                if record.first_check_in_at is not None:
+                record.refresh_from_db(fields=["status", "review_status", "first_check_in_at", "remarks", "leave_request"])
+                if record.first_check_in_at is not None or record.leave_request_id:
                     continue
                 if record.status in (
                     AttendanceRecord.Status.ON_LEAVE,
@@ -494,7 +497,7 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
                     continue
                 record.status = AttendanceRecord.Status.ABSENT
                 record.review_status = AttendanceRecord.ReviewStatus.NOT_REQUIRED
-                note = "Marked absent at attendance closing: no check-in recorded."
+                note = AUTOMATIC_ABSENCE_NOTE
                 if note not in (record.remarks or ""):
                     record.remarks = (f"{record.remarks}\n{note}").strip() if record.remarks else note
                 record.save(update_fields=["status", "review_status", "remarks", "updated_at"])

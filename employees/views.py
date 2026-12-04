@@ -22,8 +22,7 @@ from django.views.generic import CreateView, DetailView, ListView, UpdateView
 
 from audittrail.models import AuditLog
 from audittrail.services import log_action
-from core.permissions import require_office_scoped_admin
-from employee_requests.models import EmployeeRequest
+from core.permissions import has_organizational_scope, is_employee_group_user, require_office_scoped_admin
 from organization.models import Department, InstitutionProfile, Office, Position
 
 from .forms import (
@@ -67,25 +66,39 @@ def get_certificate_permissions(user):
     }
 
 
+def can_delete_own_certifications(user):
+    return (
+        user.is_active
+        and is_employee_group_user(user)
+        and user.has_perm("employees.delete_employeecertification")
+    )
+
+
 class EmployeeAccessMixin(LoginRequiredMixin, PermissionRequiredMixin):
     raise_exception = True
 
     def dispatch(self, request, *args, **kwargs):
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(request.user) and resolve_staff_hr_office(request.user) is None:
-            raise PermissionDenied("Staff HR branch could not be resolved.")
+        from core.permissions import is_employee_group_user, is_staff_hr_user, staff_hr_scope
+
+        if is_employee_group_user(request.user) and isinstance(self, (CreateView, UpdateView)):
+            raise PermissionDenied("Use the employee self-service profile to edit your information.")
+        if is_staff_hr_user(request.user):
+            office, reason = staff_hr_scope(request.user)
+            if office is None:
+                raise PermissionDenied(reason)
+        if isinstance(self, (CreateView, UpdateView)) and not has_organizational_scope(request.user):
+            raise PermissionDenied("Ask an administrator to verify your role group and authorized placement.")
         return super().dispatch(request, *args, **kwargs)
 
     def get_queryset(self):
-        queryset = super().get_queryset()
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office, staff_hr_employee_ids
-        if is_staff_hr_user(self.request.user):
-            if queryset.model is Employee:
-                return queryset.filter(pk__in=staff_hr_employee_ids(self.request.user))
-            if queryset.model is EmployeeAssignment:
-                return queryset.filter(position__office=resolve_staff_hr_office(self.request.user))
-        return queryset
+        from core.permissions import scope_assignments, scope_employees
 
+        queryset = super().get_queryset()
+        if queryset.model is Employee:
+            return scope_employees(self.request.user, queryset)
+        if queryset.model is EmployeeAssignment:
+            return scope_assignments(self.request.user, queryset)
+        return queryset
 
 
 class EmployeeListView(EmployeeAccessMixin, ListView):
@@ -96,240 +109,91 @@ class EmployeeListView(EmployeeAccessMixin, ListView):
     paginate_by = 20
 
     def get_queryset(self):
-        today = timezone.localdate()
         from core.permissions import (
-            DIRECTOR_GROUP,
-            is_employee_group_user,
-            is_branch_hr_user,
-            is_it_admin_user,
-            resolve_employee_assignment,
-            resolve_branch_hr_office,
-            resolve_director_office,
-            resolve_xefe_assignment,
-            XEFE_GROUP,
+            effective_primary_assignments, is_branch_hr_user, is_director_user, is_employee_group_user,
+            is_xefe_user, parse_record_id, scope_assignments, scope_organizational_queryset,
         )
 
-        hr_office = resolve_branch_hr_office(self.request.user) if is_branch_hr_user(self.request.user) else None
-        if is_branch_hr_user(self.request.user) and hr_office is None:
-            return Employee.objects.none()
-        self._hr_office = hr_office
-        employee_assignment = (
-            resolve_employee_assignment(self.request.user)
-            if is_employee_group_user(self.request.user)
-            else None
-        )
-        from core.permissions import is_branch_hr_user, resolve_branch_hr_office
-
-        assignments = EmployeeAssignment.objects.filter(
-            is_primary=True,
-            start_date__lte=today,
-        ).filter(Q(end_date__isnull=True) | Q(end_date__gte=today)).filter(
-            Q(employee__contract_end_date__isnull=True)
-            | Q(employee__contract_end_date__gte=today)
-        ).select_related(
+        user = self.request.user
+        assignments = scope_assignments(user, effective_primary_assignments()).select_related(
             "position__office", "position__department"
         )
-        queryset = Employee.objects.prefetch_related(
+        queryset = super().get_queryset().prefetch_related(
             Prefetch("assignments", queryset=assignments, to_attr="current_assignments")
         )
-        if self.request.user.groups.filter(name=XEFE_GROUP).exists():
-            assignment = resolve_xefe_assignment(self.request.user)
-            if assignment is None:
-                return Employee.objects.none()
-            queryset = queryset.filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office_id=assignment.position.office_id,
-                assignments__position__department_id=assignment.position.department_id,
-            ).filter(
-                Q(assignments__end_date__isnull=True)
-                | Q(assignments__end_date__gte=today)
-            ).distinct()
-            q = self.request.GET.get("q", "").strip()
-            if q:
-                queryset = queryset.filter(
-                    Q(employee_id__icontains=q)
-                    | Q(full_name__icontains=q)
-                    | Q(work_email__icontains=q)
-                    | Q(personal_phone__icontains=q)
-                    | Q(personal_email__icontains=q)
-                )
-            for field in ("employment_status", "employment_type"):
-                value = self.request.GET.get(field)
-                if value:
-                    queryset = queryset.filter(**{field: value})
-            return queryset.order_by("employee_id")
-        if self.request.user.groups.filter(name=DIRECTOR_GROUP).exists() \
-                and not self.request.user.is_superuser \
-                and not is_it_admin_user(self.request.user):
-            director_office = resolve_director_office(self.request.user)
-            if director_office is None:
-                return Employee.objects.none()
-            self._director_office = director_office
-            queryset = queryset.filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office=director_office,
-            ).filter(
-                Q(assignments__end_date__isnull=True)
-                | Q(assignments__end_date__gte=today)
-            ).distinct()
-            q = self.request.GET.get("q", "").strip()
-            if q:
-                queryset = queryset.filter(
-                    Q(employee_id__icontains=q)
-                    | Q(full_name__icontains=q)
-                    | Q(work_email__icontains=q)
-                    | Q(personal_phone__icontains=q)
-                    | Q(personal_email__icontains=q)
-                )
-            for field in ("employment_status", "employment_type"):
-                value = self.request.GET.get(field)
-                if value:
-                    queryset = queryset.filter(**{field: value})
-            department_id = self.request.GET.get("department_id")
-            if department_id:
-                from organization.models import Department
-                # Departemen filter tidak boleh mengajak cross-join ke assignment riwayat di
-                # kantor lain. Hanya departemen yang masih berada dalam kantor direktur yang
-                # diperbolehkan; selain itu cakupan tetap kosong (fail closed).
-                if not Department.objects.filter(pk=department_id, office=director_office).exists():
-                    return Employee.objects.none()
-                queryset = queryset.filter(
-                    assignments__is_primary=True,
-                    assignments__start_date__lte=today,
-                    assignments__position__office=director_office,
-                ).filter(
-                    Q(assignments__end_date__isnull=True) | Q(assignments__end_date__gte=today)
-                ).filter(assignments__position__department_id=department_id)
-            return queryset.order_by("employee_id")
-        if is_employee_group_user(self.request.user):
-            if employee_assignment is None:
-                return Employee.objects.none()
-            queryset = queryset.filter(pk=employee_assignment.employee_id)
         query = self.request.GET.get("q", "").strip()
         if query:
             queryset = queryset.filter(
-                Q(employee_id__icontains=query)
-                | Q(full_name__icontains=query)
-                | Q(work_email__icontains=query)
-                | Q(personal_phone__icontains=query)
+                Q(employee_id__icontains=query) | Q(full_name__icontains=query)
+                | Q(work_email__icontains=query) | Q(personal_phone__icontains=query)
                 | Q(personal_email__icontains=query)
             )
         for field in ("employment_status", "employment_type"):
             value = self.request.GET.get(field)
             if value:
                 queryset = queryset.filter(**{field: value})
-        assignment_filters = {
-            "office_id": "assignments__position__office_id",
-            "department_id": "assignments__position__department_id",
-            "position_id": "assignments__position_id",
-        }
-        # HR branch scoping: never trust request-supplied office/department/position.
-        if hr_office is not None:
-            queryset = queryset.filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office=hr_office,
-            ).filter(
-                Q(assignments__end_date__isnull=True)
-                | Q(assignments__end_date__gte=today)
-            ).filter(
-                Q(assignments__employee__contract_end_date__isnull=True)
-                | Q(assignments__employee__contract_end_date__gte=today)
-            )
-        for field, lookup in assignment_filters.items():
-            if field == "office_id":
-                # HR office is forced above; ignore any supplied value.
-                if hr_office is not None:
-                    continue
-            value = self.request.GET.get(field)
-            if value and hr_office is not None and field in ("department_id", "position_id"):
-                # Validate the supplied filter belongs to the HR office.
-                from organization.models import Department, Position
 
-                if field == "department_id":
-                    if not Department.objects.filter(pk=value, office=hr_office).exists():
-                        continue
-                else:
-                    if not Position.objects.filter(pk=value, office=hr_office).exists():
-                        continue
-            if value:
-                queryset = queryset.filter(
-                    assignments__is_primary=True,
-                    assignments__start_date__lte=today,
-                ).filter(
-                    Q(assignments__end_date__isnull=True)
-                    | Q(assignments__end_date__gte=today)
-                ).filter(**{lookup: value})
-        from core.permissions import is_staff_hr_user, staff_hr_employee_ids
-        if is_staff_hr_user(self.request.user):
-            queryset = queryset.filter(pk__in=staff_hr_employee_ids(self.request.user))
-        return queryset.distinct().order_by("employee_id")
+        if is_employee_group_user(user):
+            return queryset.order_by("employee_id")
+
+        filters = {}
+        for field, lookup in (
+            ("office_id", "position__office_id"),
+            ("department_id", "position__department_id"),
+            ("position_id", "position_id"),
+        ):
+            value = self.request.GET.get(field)
+            if not value:
+                continue
+            if field == "office_id" and (is_branch_hr_user(user) or is_director_user(user) or is_xefe_user(user)):
+                continue
+            pk = parse_record_id(value)
+            if pk is None:
+                return queryset.none()
+            if field == "position_id" and is_director_user(user):
+                positions = scope_organizational_queryset(user, Position.objects.all(), "office_id", "department_id")
+                if not positions.filter(pk=pk).exists():
+                    continue
+            filters[lookup] = pk
+        if filters:
+            queryset = queryset.filter(pk__in=assignments.filter(**filters).values("employee_id"))
+        return queryset.order_by("employee_id")
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         from core.permissions import (
-            is_employee_group_user,
-            is_branch_hr_user,
-            is_director_user,
-            is_it_admin_user,
-            is_xefe_user,
-            resolve_director_office,
-            resolve_xefe_assignment,
+            is_branch_hr_user, is_director_user, is_employee_group_user, is_it_admin_user,
+            is_xefe_user, organizational_offices, scope_organizational_queryset,
         )
 
-        employee_only = is_employee_group_user(self.request.user)
-        hr_only = is_branch_hr_user(self.request.user)
-        director_only = is_director_user(self.request.user)
-        xefe_only = is_xefe_user(self.request.user)
-
-        director_office = resolve_director_office(self.request.user) if director_only else None
-        xefe_assignment = resolve_xefe_assignment(self.request.user) if xefe_only else None
-
-        def department_choices():
-            if director_only and director_office is not None:
-                return Department.objects.filter(office=director_office).order_by("department_name").values_list("id", "department_name")
-            if hr_only and getattr(self, "_hr_office", None) is not None:
-                return Department.objects.filter(office=self._hr_office).order_by("department_name").values_list("id", "department_name")
-            return Department.objects.order_by("department_name").values_list("id", "department_name")
-
-        def position_choices():
-            from core.permissions import is_it_admin_user
-
-            if xefe_only and xefe_assignment is not None:
-                position = xefe_assignment.position
-                department = getattr(position, "department", None)
-                office = getattr(position, "office", None)
-                if (
-                    department is not None
-                    and office is not None
-                    and getattr(department, "office_id", None) == office.pk
-                ):
-                    return Position.objects.filter(
-                        office=office, department=department
-                    ).order_by("position_title").values_list("id", "position_title")
-                return Position.objects.none()
-            if director_only and director_office is not None:
-                return Position.objects.filter(office=director_office).order_by("position_title").values_list("id", "position_title")
-            if hr_only and getattr(self, "_hr_office", None) is not None:
-                return Position.objects.filter(office=self._hr_office).order_by("position_title").values_list("id", "position_title")
-            if self.request.user.is_superuser or is_it_admin_user(self.request.user):
-                return Position.objects.order_by("position_title").values_list("id", "position_title")
-            return Position.objects.none()
+        user = self.request.user
+        employee_only = is_employee_group_user(user)
+        hr_only = is_branch_hr_user(user)
+        director_only = is_director_user(user)
+        xefe_only = is_xefe_user(user)
+        offices = scope_organizational_queryset(user, Office.objects.order_by("office_name"), "pk")
+        departments = scope_organizational_queryset(
+            user, Department.objects.order_by("department_name"), "office_id", "pk"
+        )
+        positions = Position.objects.order_by("position_title")
+        if organizational_offices(user) is not None:
+            positions = scope_organizational_queryset(user, positions, "office_id", "department_id")
+        elif not (user.is_superuser or is_it_admin_user(user)):
+            positions = positions.none()
 
         filter_definitions = (
             ("employment_status", "Employment status", Employee.EmploymentStatus.choices),
             ("employment_type", "Employment type", Employee.EmploymentType.choices),
-            ("office_id", "Office", ([(getattr(self, "_hr_office", None).pk, getattr(self, "_hr_office", None).office_name)] if getattr(self, "_hr_office", None) is not None else Office.objects.order_by("office_name").values_list("id", "office_name"))),
-            ("department_id", "Department", department_choices()),
-            ("position_id", "Position", position_choices()),
+            ("office_id", "Office", offices.values_list("pk", "office_name")),
+            ("department_id", "Department", departments.values_list("pk", "department_name")),
+            ("position_id", "Position", positions.values_list("pk", "position_title")),
         )
         removed_names = set()
         if director_only or xefe_only:
             removed_names.add("office_id")
         if xefe_only:
             removed_names.add("department_id")
+        can_manage = not employee_only and has_organizational_scope(user)
         context.update(
             page_title="Employee List",
             search_query=self.request.GET.get("q", ""),
@@ -351,7 +215,8 @@ class EmployeeListView(EmployeeAccessMixin, ListView):
                 key: value for key, value in self.request.GET.items()
                 if key != "page" and key not in removed_names
             }),
-            can_add=self.request.user.has_perm("employees.add_employee"),
+            can_add=can_manage and user.has_perm("employees.add_employee"),
+            can_add_assignment=can_manage and user.has_perm("employees.add_employeeassignment"),
             can_delete_permanently=can_delete_employee(self.request.user),
             can_deactivate=(
                 self.request.user.is_superuser
@@ -377,89 +242,20 @@ class EmployeeDetailView(EmployeeAccessMixin, DetailView):
     template_name = "employees/employee_detail.html"
     permission_required = "employees.view_employee"
     queryset = Employee.objects.prefetch_related(
-        "assignments__position__office",
-        "assignments__position__department",
         "face_templates",
         "employee_certifications",
     )
-
-    def get_queryset(self):
-        queryset = super().get_queryset()
-        from core.permissions import (
-            DIRECTOR_GROUP,
-            is_it_admin_user,
-            is_employee_group_user,
-            is_branch_hr_user,
-            resolve_director_office,
-            resolve_employee_assignment,
-            resolve_branch_hr_office,
-            resolve_xefe_assignment,
-            XEFE_GROUP,
-        )
-
-        if is_employee_group_user(self.request.user):
-            assignment = resolve_employee_assignment(self.request.user)
-            if assignment is None:
-                return Employee.objects.none()
-            return queryset.filter(pk=assignment.employee_id)
-
-        if self.request.user.groups.filter(name=XEFE_GROUP).exists():
-            assignment = resolve_xefe_assignment(self.request.user)
-            if assignment is None:
-                return Employee.objects.none()
-            today = timezone.localdate()
-            return queryset.filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office_id=assignment.position.office_id,
-                assignments__position__department_id=assignment.position.department_id,
-            ).filter(
-                Q(assignments__end_date__isnull=True)
-                | Q(assignments__end_date__gte=today)
-            ).distinct()
-
-        if self.request.user.groups.filter(name=DIRECTOR_GROUP).exists() \
-                and not self.request.user.is_superuser \
-                and not is_it_admin_user(self.request.user):
-            director_office = resolve_director_office(self.request.user)
-            if director_office is None:
-                return Employee.objects.none()
-            today = timezone.localdate()
-            return queryset.filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office=director_office,
-            ).filter(
-                Q(assignments__end_date__isnull=True)
-                | Q(assignments__end_date__gte=today),
-                Q(assignments__employee__contract_end_date__isnull=True)
-                | Q(assignments__employee__contract_end_date__gte=today),
-            ).distinct()
-
-        if is_branch_hr_user(self.request.user):
-            hr_office = resolve_branch_hr_office(self.request.user)
-            if hr_office is None:
-                return Employee.objects.none()
-            today = timezone.localdate()
-            return queryset.filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office=hr_office,
-            ).filter(
-                Q(assignments__end_date__isnull=True)
-                | Q(assignments__end_date__gte=today)
-            ).distinct()
-        return queryset
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         employee = self.object
         today = timezone.localdate()
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        assignment_queryset = employee.assignments.all()
-        if is_staff_hr_user(self.request.user):
-            assignment_queryset = assignment_queryset.filter(position__office=resolve_staff_hr_office(self.request.user))
-        assignments = list(assignment_queryset)
+        from core.permissions import is_employee_group_user, scope_assignments
+
+        can_manage = not is_employee_group_user(self.request.user)
+        assignments = list(scope_assignments(
+            self.request.user, employee.assignments.select_related("position__office", "position__department")
+        ))
         current = [
             item for item in assignments
             if item.is_primary and item.start_date <= today
@@ -479,8 +275,8 @@ class EmployeeDetailView(EmployeeAccessMixin, DetailView):
             certifications=list(employee.employee_certifications.all()) if certificate_perms["view"] else [],
             assignments=assignments,
             current_assignments=current,
-            can_edit=self.request.user.has_perm("employees.change_employee"),
-            can_add_assignment=self.request.user.has_perm("employees.add_employeeassignment"),
+            can_edit=can_manage and self.request.user.has_perm("employees.change_employee"),
+            can_add_assignment=can_manage and self.request.user.has_perm("employees.add_employeeassignment"),
             can_deactivate=(
                 employee.employment_status == Employee.EmploymentStatus.ACTIVE
                 and self.request.user.is_superuser
@@ -488,10 +284,6 @@ class EmployeeDetailView(EmployeeAccessMixin, DetailView):
             ),
             deactivate_url=reverse("employees:employee-deactivate", args=[employee.pk]),
             face_templates=employee.face_templates.all(),
-            recent_requests=EmployeeRequest.objects.filter(
-                employee_assignment__employee=employee,
-                **({"branch": resolve_staff_hr_office(self.request.user)} if is_staff_hr_user(self.request.user) else {})
-            ).order_by("-submitted_at")[:5],
         )
         return context
 
@@ -678,23 +470,29 @@ class EmployeeSelfServiceProfileView(LoginRequiredMixin, View):
         return super().dispatch(request, *args, **kwargs)
 
     def get_employee(self):
-        employee = getattr(self.request.user, "employee_profile", None)
+        employee = get_linked_employee(self.request.user)
         if employee is None:
             raise PermissionDenied("Your account is not linked to an employee profile.")
         return employee
 
+    def get_certification_formset(self, employee, **kwargs):
+        permissions = get_certificate_permissions(self.request.user)
+        formset = EmployeeSelfServiceCertificationFormSet(
+            instance=employee, prefix=CERTIFICATION_FORMSET_PREFIX, **kwargs
+        )
+        formset.can_change_certificates = permissions["change"]
+        formset.can_delete_certificates = permissions["delete"]
+        return formset
+
     def get(self, request):
         employee = self.get_employee()
         form = EmployeeSelfServiceForm(instance=employee)
-        formset = EmployeeSelfServiceCertificationFormSet(instance=employee, prefix=CERTIFICATION_FORMSET_PREFIX)
-        return self.render(form, formset)
+        return self.render(form, self.get_certification_formset(employee))
 
     def post(self, request):
         employee = self.get_employee()
         form = EmployeeSelfServiceForm(request.POST, request.FILES, instance=employee)
-        formset = EmployeeSelfServiceCertificationFormSet(
-            request.POST, request.FILES, instance=employee, prefix=CERTIFICATION_FORMSET_PREFIX,
-        )
+        formset = self.get_certification_formset(employee, data=request.POST, files=request.FILES)
         if form.is_valid() and formset.is_valid():
             with transaction.atomic():
                 form.save()
@@ -707,11 +505,41 @@ class EmployeeSelfServiceProfileView(LoginRequiredMixin, View):
         return render(self.request, self.template_name, {
             "form": form,
             "cert_formset": formset,
-            "cert_perms": {"view": True, "add": True, "change": True, "delete": False},
+            "cert_perms": {"view": True},
             "page_title": "Edit My Profile",
             "stored_spouse": bool(form.instance.has_stored_spouse_details),
             "institution": InstitutionProfile.objects.filter(pk=1).first(),
         })
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class EmployeeSelfServiceCertificationDeleteView(LoginRequiredMixin, View):
+    def dispatch(self, request, *args, **kwargs):
+        if request.user.is_authenticated and not can_delete_own_certifications(request.user):
+            raise PermissionDenied
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_certificate(self, pk):
+        employee = get_linked_employee(self.request.user)
+        if employee is None:
+            raise PermissionDenied
+        return get_object_or_404(employee.employee_certifications, pk=pk)
+
+    def get(self, request, pk):
+        certificate = self.get_certificate(pk)
+        return render(request, "core/action_confirm.html", {
+            "page_title": "Delete certificate",
+            "prompt": "Permanently delete this certificate?",
+            "object_label": certificate.certificate_name,
+            "warning": "The certificate and any attached document will be removed.",
+            "confirm_label": "Delete certificate",
+            "back_url": reverse("dashboard") + "#uploaded-certificates",
+        })
+
+    def post(self, request, pk):
+        self.get_certificate(pk).delete()
+        messages.success(request, "Certificate deleted.")
+        return redirect(reverse("dashboard") + "#uploaded-certificates")
 
 
 class EmployeeCertificationDownloadView(EmployeeAccessMixin, View):
@@ -730,35 +558,10 @@ class EmployeeCertificationDownloadView(EmployeeAccessMixin, View):
         return super().has_permission()
 
     def get(self, request, pk):
-        from core.permissions import is_staff_hr_user, staff_hr_employee_ids
-        certificates = EmployeeCertification.objects.all()
-        if is_staff_hr_user(request.user):
-            certificates = certificates.filter(employee_id__in=staff_hr_employee_ids(request.user))
-        certification = get_object_or_404(certificates, pk=pk)
-        from core.permissions import is_branch_hr_user, resolve_branch_hr_office
+        from core.permissions import scope_employees
 
-        from core.permissions import is_employee_group_user
-
-        if is_employee_group_user(request.user):
-            employee = get_linked_employee(request.user)
-            if employee is None or certification.employee_id != employee.pk:
-                raise Http404()
-
-        if is_branch_hr_user(request.user):
-            hr_office = resolve_branch_hr_office(request.user)
-            if hr_office is None:
-                raise Http404()
-            # employee must be in HR office
-            today = timezone.localdate()
-            emp_ok = Employee.objects.filter(pk=certification.employee_id).filter(
-                assignments__is_primary=True,
-                assignments__start_date__lte=today,
-                assignments__position__office=hr_office,
-            ).filter(
-                Q(assignments__end_date__isnull=True) | Q(assignments__end_date__gte=today)
-            ).exists()
-            if not emp_ok:
-                raise Http404()
+        employees = scope_employees(request.user, Employee.objects.all())
+        certification = get_object_or_404(EmployeeCertification.objects.filter(employee__in=employees), pk=pk)
         if not certification.document_file:
             raise Http404("This certificate has no document.")
         try:
@@ -938,25 +741,11 @@ class AssignmentListView(EmployeeAccessMixin, ListView):
     paginate_by = 20
 
     def get_queryset(self):
-        queryset = EmployeeAssignment.objects.select_related(
+        from core.permissions import parse_record_id
+
+        queryset = super().get_queryset().select_related(
             "employee", "position__office", "position__department", "assigned_by"
         )
-        from core.permissions import is_branch_hr_user, resolve_branch_hr_office
-
-        hr_office = resolve_branch_hr_office(self.request.user) if is_branch_hr_user(self.request.user) else None
-        if is_branch_hr_user(self.request.user):
-            if hr_office is None:
-                return EmployeeAssignment.objects.none()
-            queryset = queryset.filter(position__office=hr_office)
-        from core.permissions import is_employee_group_user, resolve_employee_assignment
-
-        if is_employee_group_user(self.request.user):
-            assignment = resolve_employee_assignment(self.request.user)
-            if assignment is None:
-                return EmployeeAssignment.objects.none()
-            queryset = queryset.filter(employee=assignment.employee)
-        self._hr_office = hr_office
-        # ignore forged office_id param for HR
         query = self.request.GET.get("q", "").strip()
         if query:
             queryset = queryset.filter(
@@ -966,34 +755,36 @@ class AssignmentListView(EmployeeAccessMixin, ListView):
                 | Q(position__office__office_name__icontains=query)
             )
         for field in ("position__office_id", "position__department_id", "position_id", "assignment_type", "is_primary"):
-            if field == "position__office_id" and hr_office is not None:
-                continue
             value = self.request.GET.get(field)
-            if value and hr_office is not None and field in ("position__department_id", "position_id"):
-                from organization.models import Department, Position
-
-                if field == "position__department_id":
-                    if not Department.objects.filter(pk=value, office=hr_office).exists():
-                        continue
-                else:
-                    if not Position.objects.filter(pk=value, office=hr_office).exists():
-                        continue
-            if value:
-                queryset = queryset.filter(**{field: value})
+            if not value:
+                continue
+            if field.endswith("_id"):
+                value = parse_record_id(value)
+                if value is None:
+                    return queryset.none()
+            elif field == "is_primary" and value not in {"True", "False"}:
+                return queryset.none()
+            queryset = queryset.filter(**{field: value})
         return queryset
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        from core.permissions import is_employee_group_user, is_branch_hr_user
+        from core.permissions import is_employee_group_user, is_branch_hr_user, scope_organizational_queryset
 
+        user = self.request.user
+        can_manage = not is_employee_group_user(user) and has_organizational_scope(user)
         context.update(
             page_title="Employee Assignments & Transfers",
             search_query=self.request.GET.get("q", ""),
-            can_add=self.request.user.has_perm("employees.add_employeeassignment"),
-            can_edit=self.request.user.has_perm("employees.change_employeeassignment"),
-            offices=(Office.objects.filter(pk=getattr(self, "_hr_office", None).pk) if getattr(self, "_hr_office", None) is not None else Office.objects.order_by("office_name")),
-            departments=(Department.objects.filter(office=getattr(self, "_hr_office", None)).order_by("department_name") if getattr(self, "_hr_office", None) is not None else Department.objects.order_by("department_name")),
-            positions=(Position.objects.filter(office=getattr(self, "_hr_office", None)).order_by("position_title") if getattr(self, "_hr_office", None) is not None else Position.objects.order_by("position_title")),
+            can_add=can_manage and user.has_perm("employees.add_employeeassignment"),
+            can_edit=can_manage and user.has_perm("employees.change_employeeassignment"),
+            offices=scope_organizational_queryset(user, Office.objects.order_by("office_name"), "pk"),
+            departments=scope_organizational_queryset(
+                user, Department.objects.order_by("department_name"), "office_id", "pk"
+            ),
+            positions=scope_organizational_queryset(
+                user, Position.objects.order_by("position_title"), "office_id", "department_id"
+            ),
             assignment_types=EmployeeAssignment.AssignmentType.choices,
             is_employee=is_employee_group_user(self.request.user),
             is_hr=is_branch_hr_user(self.request.user),
@@ -1007,30 +798,18 @@ class AssignmentDetailView(EmployeeAccessMixin, DetailView):
     permission_required = "employees.view_employeeassignment"
     
     def get_queryset(self):
-        queryset = EmployeeAssignment.objects.select_related(
+        return super().get_queryset().select_related(
             "employee", "position__office", "position__department", "assigned_by"
         )
-        from core.permissions import is_branch_hr_user, resolve_branch_hr_office
-
-        if is_branch_hr_user(self.request.user):
-            hr_office = resolve_branch_hr_office(self.request.user)
-            if hr_office is None:
-                return EmployeeAssignment.objects.none()
-            queryset = queryset.filter(position__office=hr_office)
-        from core.permissions import is_employee_group_user, resolve_employee_assignment
-
-        if is_employee_group_user(self.request.user):
-            assignment = resolve_employee_assignment(self.request.user)
-            if assignment is None:
-                return EmployeeAssignment.objects.none()
-            queryset = queryset.filter(employee=assignment.employee)
-        return queryset
 
     def get_context_data(self, **kwargs):
+        from core.permissions import is_employee_group_user
+
         context = super().get_context_data(**kwargs)
         context.update(
             page_title="Assignment Details",
-            can_edit=self.request.user.has_perm("employees.change_employeeassignment"),
+            can_edit=not is_employee_group_user(self.request.user)
+            and self.request.user.has_perm("employees.change_employeeassignment"),
         )
         return context
 

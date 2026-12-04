@@ -69,7 +69,9 @@ class StaffHRBranchRepairTests(TestCase):
         for name, pk in [('office-detail',self.offices[1].pk),('department-detail',self.departments[1].pk),('position-detail',self.positions[1].pk)]:
             self.assertEqual(self.client.get(reverse('organization:'+name,args=[pk])).status_code,404)
         self.assertEqual(self.client.get(reverse('organization:department-list')).status_code,200)
-        self.assertEqual(self.client.post(reverse('organization:department-update',args=[self.departments[0].pk]),{}).status_code,403)
+        response = self.client.post(reverse('organization:department-update', args=[self.departments[0].pk]), {})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context['form'].errors)
 
     def test_missing_assignment_fails_closed(self):
         self.assignments[0].delete()
@@ -116,3 +118,36 @@ class StaffHRBranchRepairTests(TestCase):
             EmployeeScheduleForm(instance=schedule,user=self.user)
         response=self.client.get(reverse('attendance:schedule-preview'),{'office':self.offices[1].pk,'employee_assignment':self.assignments[1].pk,'shift':shift.pk,'schedule':schedule.pk,'work_date':str(day)})
         self.assertEqual(response.status_code,403)
+
+
+    def test_staff_hr_configuration_diagnostics_and_branch_parity(self):
+        self.group.permissions.add(Permission.objects.get(codename="view_attendancerecord"))
+        second = get_user_model().objects.create_user(username="staff-other-branch")
+        second.groups.add(self.group)
+        UserEmployeeLink.objects.create(user=second, employee=self.employees[1])
+        for index, user in enumerate((self.user, second)):
+            self.client.force_login(user)
+            dashboard = self.client.get(reverse("dashboard"))
+            self.assertContains(dashboard, self.offices[index].office_name)
+            self.assertContains(dashboard, reverse("attendance:history"))
+            response = self.client.get(reverse("employees:employee-list"))
+            self.assertEqual(list(response.context["employees"]), [self.employees[index]])
+            self.assertTrue(self.client.get(reverse("organization:department-list")).context["can_create"])
+            self.assertTrue(self.client.get(reverse("organization:department-detail", args=[self.departments[index].pk])).context["can_edit"])
+
+        assignment = self.assignments[1]
+        dashboard_url = reverse("dashboard")
+        today = timezone.localdate()
+        overlap = EmployeeAssignment.objects.create(
+            employee=self.employees[1], position=self.positions[0], start_date=today, end_date=today,
+        )
+        self.assertContains(self.client.get(dashboard_url), "Multiple current primary assignments overlap")
+        overlap.delete()
+        EmployeeAssignment.objects.filter(pk=assignment.pk).update(end_date=today - timedelta(days=1))
+        self.assertContains(self.client.get(dashboard_url), "The primary assignment has expired")
+        assignment.delete()
+        self.assertContains(self.client.get(dashboard_url), "No primary assignment is recorded")
+        UserEmployeeLink.objects.filter(user=second).delete()
+        self.assertContains(self.client.get(dashboard_url), "link this account to an employee profile")
+        second.groups.set([Group.objects.create(name="HR Staff")])
+        self.assertContains(self.client.get(dashboard_url), "exact Staff HR group")

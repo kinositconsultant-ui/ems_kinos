@@ -32,7 +32,7 @@
         <div class="card-header bg-transparent"><h2 class="h5 mb-0">Recorded attendance events <span class="badge text-bg-secondary ms-1">actual</span></h2></div>
         <div class="card-body">
             {% if attendance_record %}
-                <p class="small text-body-secondary">Attendance result: <strong>{{ attendance_record.get_status_display }}</strong>{% if attendance_record.review_status != "not_required" %} &middot; review: {{ attendance_record.get_review_status_display }}{% endif %}</p>
+                <p class="small text-body-secondary">Attendance result: <strong>{{ attendance_record.completeness_label }}</strong>{% if attendance_record.review_status != "not_required" %} &middot; review: {{ attendance_record.get_review_status_display }}{% endif %}</p>
             {% endif %}
             {% if actual_events %}
                 <div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>Event</th><th>Recorded at</th><th>Source</th><th>Verification</th></tr></thead><tbody>

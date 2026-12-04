@@ -13,10 +13,10 @@
                 <h1 class="h4 fw-semibold mb-1">{{ page_title }}</h1>
                 <p class="text-body-secondary mb-0">Manage employee records and current placements.</p>
             </div>
-            {% if can_add %}
+            {% if can_add or can_add_assignment %}
   <div class="d-flex gap-2">
-    <a class="btn btn-primary" href="{% url 'employees:employee-create' %}"><i class="bi bi-person-plus me-1" aria-hidden="true"></i>Add employee</a>
-    <a class="btn btn-primary" href="{% url 'employees:assignment-create' %}"><i class="bi bi-circle-arrow-up-right me-1" aria-hidden="true"></i>Add Assignment</a>
+    {% if can_add %}<a class="btn btn-primary" href="{% url 'employees:employee-create' %}"><i class="bi bi-person-plus me-1" aria-hidden="true"></i>Add employee</a>{% endif %}
+    {% if can_add_assignment %}<a class="btn btn-primary" href="{% url 'employees:assignment-create' %}"><i class="bi bi-circle-arrow-up-right me-1" aria-hidden="true"></i>Add Assignment</a>{% endif %}
   </div>
 {% endif %}
         </div>

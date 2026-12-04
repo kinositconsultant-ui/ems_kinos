@@ -1,5 +1,7 @@
 from django import forms
 
+from core.permissions import organizational_offices, scope_organizational_queryset
+
 from .models import Department, InstitutionProfile, Office, Position
 
 
@@ -120,10 +122,12 @@ class OfficeForm(BootstrapModelForm):
         }
         widgets = {"address": forms.Textarea(attrs={"rows": 3})}
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.instance.pk:
-            self.fields["parent_office"].queryset = Office.objects.exclude(pk=self.instance.pk)
+        offices = self.fields["parent_office"].queryset
+        if user is not None:
+            offices = scope_organizational_queryset(user, offices, "pk")
+        self.fields["parent_office"].queryset = offices.exclude(pk=self.instance.pk)
 
     def clean_parent_office(self):
         parent = self.cleaned_data.get("parent_office")
@@ -154,16 +158,15 @@ class DepartmentForm(BootstrapModelForm):
 
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self._staff_hr_office = None
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(user):
-            self._staff_hr_office = resolve_staff_hr_office(user)
-        if self._staff_hr_office is not None:
-            self.fields["office"].queryset = Office.objects.filter(pk=self._staff_hr_office.pk)
-            self.fields["office"].initial = self._staff_hr_office
-            self.fields["parent_department"].queryset = Department.objects.filter(office=self._staff_hr_office).select_related("office")
-        else:
-            self.fields["parent_department"].queryset = Department.objects.select_related("office")
+        offices = organizational_offices(user) if user is not None else None
+        if offices is not None:
+            self.fields["office"].queryset = offices
+            if not self.instance.pk:
+                self.fields["office"].initial = offices.first()
+        if user is not None:
+            self.fields["parent_department"].queryset = scope_organizational_queryset(
+                user, Department.objects.select_related("office"), "office_id", "pk"
+            )
         if self.instance.pk:
             self.fields["parent_department"].queryset = self.fields["parent_department"].queryset.exclude(
                 pk=self.instance.pk
@@ -173,10 +176,6 @@ class DepartmentForm(BootstrapModelForm):
         cleaned = super().clean()
         office = cleaned.get("office")
         parent = cleaned.get("parent_department")
-        if self._staff_hr_office is not None and office is not None and office.pk != self._staff_hr_office.pk:
-            self.add_error("office", "You may only manage departments in your authorized branch.")
-        if self._staff_hr_office is not None and parent is not None and parent.office_id != self._staff_hr_office.pk:
-            self.add_error("parent_department", "Parent department must belong to your authorized branch.")
         if office and parent and parent.office_id != office.pk:
             self.add_error("parent_department", "Parent department must belong to the selected office.")
         current = parent
@@ -209,18 +208,25 @@ class PositionForm(BootstrapModelForm):
 
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self._staff_hr_office = None
-        from core.permissions import is_staff_hr_user, resolve_staff_hr_office
-        if is_staff_hr_user(user):
-            self._staff_hr_office = resolve_staff_hr_office(user)
-        if self._staff_hr_office is not None:
-            self.fields["office"].queryset = Office.objects.filter(pk=self._staff_hr_office.pk)
-            self.fields["office"].initial = self._staff_hr_office
-            self.fields["department"].queryset = Department.objects.filter(office=self._staff_hr_office, is_active=True).select_related("office")
-            self.fields["reports_to_position"].queryset = Position.objects.filter(office=self._staff_hr_office).select_related("office")
-        else:
-            self.fields["department"].queryset = Department.objects.select_related("office")
-            self.fields["reports_to_position"].queryset = Position.objects.select_related("office")
+        from core.permissions import is_executive_institution_user, is_staff_hr_user, is_xefe_user
+
+        self.fields["department"].required = is_xefe_user(user) and not is_executive_institution_user(user)
+        offices = organizational_offices(user) if user is not None else None
+        if offices is not None:
+            self.fields["office"].queryset = offices
+            if not self.instance.pk:
+                self.fields["office"].initial = offices.first()
+        if user is not None:
+            departments = Department.objects.select_related("office")
+            if is_staff_hr_user(user):
+                departments = departments.filter(is_active=True)
+            self.fields["department"].queryset = scope_organizational_queryset(
+                user, departments, "office_id", "pk"
+            )
+        if user is not None:
+            self.fields["reports_to_position"].queryset = scope_organizational_queryset(
+                user, Position.objects.select_related("office"), "office_id", "department_id"
+            )
         if self.instance.pk:
             self.fields["reports_to_position"].queryset = self.fields["reports_to_position"].queryset.exclude(
                 pk=self.instance.pk
@@ -231,13 +237,6 @@ class PositionForm(BootstrapModelForm):
         office = cleaned.get("office")
         department = cleaned.get("department")
         manager = cleaned.get("reports_to_position")
-        if self._staff_hr_office is not None:
-            if office is not None and office.pk != self._staff_hr_office.pk:
-                self.add_error("office", "You may only manage positions in your authorized branch.")
-            if department is not None and department.office_id != self._staff_hr_office.pk:
-                self.add_error("department", "Department must belong to your authorized branch.")
-            if manager is not None and manager.office_id != self._staff_hr_office.pk:
-                self.add_error("reports_to_position", "Reporting position must belong to your authorized branch.")
         if office and department and department.office_id != office.pk:
             self.add_error("department", "Department must belong to the selected office.")
         current = manager

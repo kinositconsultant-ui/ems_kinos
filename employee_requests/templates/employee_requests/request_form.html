@@ -18,9 +18,9 @@
       const name = div.getAttribute('data-field');
       let show = true;
       if (name === 'duration_type' || name === 'leave_type') show = isLeave;
-      else if (name === 'attendance_record') show = isCorrection;
+      else if (name === 'travel_destination') show = value === 'business_trip';
+      else if (name === 'attendance_record') show = isCorrection || isHourly;
       else if (name === 'requested_check_in_at' || name === 'requested_check_out_at') show = isCorrection || isHourly;
-      else if (name === 'start_date' || name === 'end_date') show = isLeave || isCorrection || value === 'business_trip';
       div.style.display = show ? '' : 'none';
     });
   }

@@ -14,10 +14,15 @@ Including another URLconf
     1. Import the include() function: from django.urls import include, path
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
+from pathlib import Path
+
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
+from django.http import Http404
 from django.urls import include, path
+from django.utils._os import safe_join
+from django.views.static import serve
 
 from core.views import dashboard
 from core.views import (
@@ -48,5 +53,13 @@ urlpatterns = [
     path('admin/', admin.site.urls),
 ]
 
+def serve_local_media(request, path, document_root):
+    root = Path(document_root).resolve()
+    target = Path(safe_join(document_root, path.lstrip("/"))).resolve()
+    if target.is_relative_to(root / "employees" / "certifications"):
+        raise Http404()
+    return serve(request, path, document_root=document_root)
+
+
 if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+    urlpatterns += static(settings.MEDIA_URL, view=serve_local_media, document_root=settings.MEDIA_ROOT)

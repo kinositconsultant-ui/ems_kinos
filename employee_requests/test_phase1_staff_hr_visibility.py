@@ -7,7 +7,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from attendance.models import EmployeeSchedule, Shift
-from employees.models import Employee, EmployeeAssignment
+from employees.models import Employee, EmployeeAssignment, UserEmployeeLink
 from organization.models import Department, Office, Position
 
 from .models import EmployeeRequest, LeaveType, RequestApproval
@@ -85,6 +85,7 @@ class StaffHRVisibilityPhase1Tests(TestCase):
             user=user, employee_id=employee_id, full_name=username.title(),
             employment_status=Employee.EmploymentStatus.ACTIVE,
         )
+        UserEmployeeLink.objects.create(user=user, employee=emp)
         EmployeeAssignment.objects.create(
             employee=emp, position=position, start_date=date(2024, 1, 1),
             is_primary=True, assignment_type=EmployeeAssignment.AssignmentType.PRIMARY,

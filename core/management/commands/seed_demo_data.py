@@ -679,18 +679,8 @@ class Command(BaseCommand):
         request_specs = []
         for index, assignment in enumerate(assignments[:10], start=1):
             leave_type = leave_types[index % len(leave_types)]
-            request_type = [
-                EmployeeRequest.RequestType.LEAVE,
-                EmployeeRequest.RequestType.ABSENCE_PERMISSION,
-                EmployeeRequest.RequestType.LATE_ARRIVAL,
-                EmployeeRequest.RequestType.EARLY_DEPARTURE,
-                EmployeeRequest.RequestType.ATTENDANCE_CORRECTION,
-                EmployeeRequest.RequestType.OVERTIME,
-                EmployeeRequest.RequestType.BUSINESS_TRIP,
-                EmployeeRequest.RequestType.LEAVE,
-                EmployeeRequest.RequestType.ABSENCE_PERMISSION,
-                EmployeeRequest.RequestType.LATE_ARRIVAL,
-            ][index - 1]
+            types = EmployeeRequest.SUBMITTABLE_TYPES
+            request_type = types[(index - 1) % len(types)]
             start_date = date.today() - timedelta(days=10 + index)
             end_date = start_date + timedelta(days=1 if request_type == EmployeeRequest.RequestType.LEAVE else 0)
             request_number = f"DEMO-REQ-{index:03d}"
@@ -703,6 +693,7 @@ class Command(BaseCommand):
                     "employee_assignment": assignment,
                     "leave_type": leave_type if request_type == EmployeeRequest.RequestType.LEAVE else None,
                     "request_type": request_type,
+                    "travel_destination": "Demo destination" if request_type == EmployeeRequest.RequestType.BUSINESS_TRIP else "",
                     "start_date": start_date,
                     "end_date": end_date,
                     "reason": "DEMO DATA — synthetic employee request for interface testing only.",

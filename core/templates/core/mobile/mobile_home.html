@@ -48,7 +48,7 @@
         <div class="m-metric">
             <span class="m-metric-label">{% trans "Today" %}</span>
             <span class="m-metric-value">
-                {% if today_record %}{{ today_record.get_status_display }}{% else %}{% trans "Not recorded" %}{% endif %}
+                {% if today_record %}{{ today_record.attendance_status_label }}{% else %}{% trans "Not recorded" %}{% endif %}
             </span>
         </div>
         <div class="m-metric">
@@ -63,6 +63,7 @@
             <span class="m-metric-label">{% trans "This month" %}</span>
             <span class="m-metric-value">{{ month_checked_in }}<span class="m-metric-unit">/{{ month_total }}</span></span>
             <span class="m-metric-note">
+                {% if month_on_leave %}{{ month_on_leave }} {% trans "on leave" %} · {% endif %}
                 {% if month_late_count > 0 %}{{ month_late_count }} {% trans "late" %}{% else %}{% trans "On track" %}{% endif %}
             </span>
         </div>

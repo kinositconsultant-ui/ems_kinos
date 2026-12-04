@@ -16,7 +16,7 @@
                 <div class="col-md-6"><div class="border rounded-3 p-4 h-100"><h2 class="h6">Approval Tasks</h2><p class="text-body-secondary small">Review RequestApproval tasks assigned to you (Xefe/Director).</p><a class="btn btn-outline-primary btn-sm" href="{% url 'employee_requests:approval-history' %}?pending=1">Open pending approvals</a></div></div>
                 {% endif %}
                 {% if show_schedule_processing %}
-                <div class="col-md-6"><div class="border rounded-3 p-4 h-100"><h2 class="h6">Schedule Processing</h2><p class="text-body-secondary small">Execute approved Director decisions for your authorized branch. No approval authority is granted here.</p><a class="btn btn-outline-primary btn-sm" href="{% url 'employee_requests:schedule-processing-waiting' %}">Waiting for Processing <span class="badge text-bg-warning">{{ waiting_count }}</span></a> <a class="btn btn-outline-secondary btn-sm" href="{% url 'employee_requests:schedule-processing-processed' %}">Processed <span class="badge text-bg-secondary">{{ processed_count }}</span></a></div></div>
+                <div class="col-md-6"><div class="border rounded-3 p-4 h-100"><h2 class="h6">Schedule Processing</h2><p class="text-body-secondary small">Process approved requests in your authorized branch.</p><a class="btn btn-outline-primary btn-sm" href="{% url 'employee_requests:schedule-processing-waiting' %}">Waiting for Processing <span class="badge text-bg-warning">{{ waiting_count }}</span></a> <a class="btn btn-outline-secondary btn-sm" href="{% url 'employee_requests:schedule-processing-processed' %}">Processed <span class="badge text-bg-secondary">{{ processed_count }}</span></a></div></div>
                 {% endif %}
             </div>
         </div>

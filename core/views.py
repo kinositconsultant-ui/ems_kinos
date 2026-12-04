@@ -5,7 +5,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from employees.models import Employee, EmployeeAssignment
-from employees.views import build_id_card
+from employees.views import build_id_card, can_delete_own_certifications
 from attendance.models import AttendanceRecord
 from employee_requests.models import EmployeeRequest
 from organization.models import InstitutionProfile
@@ -43,6 +43,7 @@ def mobile_home(request):
 
     today_record = None
     month_total = 0
+    month_on_leave = 0
     month_checked_in = 0
     month_late_count = 0
     try:
@@ -61,6 +62,8 @@ def mobile_home(request):
             schedule__work_date__gte=month_start,
             schedule__work_date__lte=today,
         )
+        month_on_leave = month_qs.filter(status=AttendanceRecord.Status.ON_LEAVE).count()
+        month_qs = month_qs.exclude(status=AttendanceRecord.Status.ON_LEAVE)
         month_total = month_qs.count()
         month_checked_in = month_qs.exclude(first_check_in_at__isnull=True).count()
         month_late_count = month_qs.filter(late_minutes__gt=0).count()
@@ -99,6 +102,7 @@ def mobile_home(request):
         "assignment_ambiguous": assignment_ambiguous,
         "today_record": today_record,
         "month_total": month_total,
+        "month_on_leave": month_on_leave,
         "month_checked_in": month_checked_in,
         "month_late_count": month_late_count,
         "month_late_minutes": 0,
@@ -232,6 +236,7 @@ def _employee_dashboard(request):
 
     today_record = None
     month_total = 0
+    month_on_leave = 0
     month_checked_in = 0
     month_checked_out = 0
     month_late_count = 0
@@ -253,6 +258,8 @@ def _employee_dashboard(request):
             schedule__work_date__gte=month_start,
             schedule__work_date__lte=today,
         )
+        month_on_leave = month_qs.filter(status=AttendanceRecord.Status.ON_LEAVE).count()
+        month_qs = month_qs.exclude(status=AttendanceRecord.Status.ON_LEAVE)
         month_total = month_qs.count()
         month_checked_in = month_qs.exclude(first_check_in_at__isnull=True).count()
         month_checked_out = month_qs.filter(last_check_out_at__isnull=False).count()
@@ -292,6 +299,7 @@ def _employee_dashboard(request):
         "assignment_ambiguous": assignment_ambiguous,
         "today_record": today_record,
         "month_total": month_total,
+        "month_on_leave": month_on_leave,
         "month_checked_in": month_checked_in,
         "month_checked_out": month_checked_out,
         "month_late_count": month_late_count,
@@ -304,6 +312,7 @@ def _employee_dashboard(request):
         "recent_requests": recent_requests,
         "institution": institution,
         "profile_certifications": certifications,
+        "can_delete_profile_certifications": can_delete_own_certifications(request.user),
         "id_card": id_card,
     }
     return render(request, "core/dashboard.html", context)

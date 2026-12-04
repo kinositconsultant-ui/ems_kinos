@@ -424,11 +424,21 @@ class MobilePersistenceTests(KioskFixtureMixin, TestCase):
         reader.is_staff = True
         reader.save(update_fields=["is_staff"])
         reader.groups.set([Group.objects.get(name=STAFF_HR_GROUP)])
-        admin_list = self.client.get(reverse("admin:attendance_faceverificationlog_changelist"))
-        self.assertEqual(set(admin_list.context["cl"].result_list), {own, kiosk, other_local})
-        admin_detail = self.client.get(reverse("admin:attendance_faceverificationlog_change", args=[own.pk]))
-        self.assertContains(admin_detail, "Different employee")
-        self.assertNotContains(admin_detail, other.full_name)
+        admin_list_url = reverse("admin:attendance_faceverificationlog_changelist")
+        admin_detail_url = reverse("admin:attendance_faceverificationlog_change", args=[own.pk])
+        for url in (admin_list_url, admin_detail_url):
+            self.assertRedirects(
+                self.client.get(url), f"{reverse('admin:login')}?next={url}",
+                fetch_redirect_response=False,
+            )
+
+        admin = get_user_model().objects.create_superuser(username="verification-admin")
+        self.client.force_login(admin)
+        admin_list = self.client.get(admin_list_url)
+        self.assertEqual(set(admin_list.context["cl"].result_list), {own, foreign, legacy, kiosk, other_local})
+        admin_detail = self.client.get(admin_detail_url)
+        self.assertEqual(admin_detail.status_code, 200)
+        self.assertEqual(admin_detail.context["original"], own)
 
     def test_mobile_check_in_persists_event_record_and_verification(self):
         with patch(

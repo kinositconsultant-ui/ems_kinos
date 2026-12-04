@@ -98,7 +98,7 @@ SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 # Application definition
 
 INSTALLED_APPS = [
-    'django.contrib.admin',
+    'core.admin.AttendanceAdminConfig',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
@@ -274,7 +274,7 @@ ADMINLTE = {
                     'text': 'Attendance Events',
                     'icon': 'bi bi-broadcast',
                     'route': 'attendance:event-list',
-                    'can': 'attendance.view_attendancerecord',
+                    'can': 'attendance.view_attendanceevent',
                 },
             ],
         },

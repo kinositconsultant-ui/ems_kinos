@@ -1,32 +1,32 @@
+from collections import Counter
+
 from django.core.management.base import BaseCommand
 
 from employee_requests.models import EmployeeRequest, RequestApproval
 
 
 class Command(BaseCommand):
-    help = "Reports pending requests that may need manual routing to Xefe or Director."
+    help = "Read-only inventory of existing pending requests that may need a routing decision."
 
     def handle(self, *args, **options):
         pending = EmployeeRequest.objects.filter(
-            status__in=[
-                EmployeeRequest.Status.PENDING,
-                EmployeeRequest.Status.UNDER_REVIEW,
-            ]
-        ).select_related("employee_assignment__position__office")
-        found = 0
-        for request_record in pending:
-            legacy_hr_tasks = request_record.approval_steps.filter(
-                approver__groups__name="HR Office",
-                decision=RequestApproval.Decision.PENDING,
-            )
-            if legacy_hr_tasks.exists() or request_record.workflow_stage in ("", "xefe_review"):
-                found += 1
-                office = request_record.employee_assignment.position.office
-                self.stdout.write(
-                    f"{request_record.request_number}: {request_record.status}/{request_record.workflow_stage}; "
-                    f"branch={office.office_code}; route to one eligible Xefe for "
-                    f"{request_record.employee_assignment.position.department_id} in stage 'xefe_review', "
-                    "then one branch Director; legacy tasks were not rewritten."
-                )
-        if not found:
-            self.stdout.write("No pending requests require routing review.")
+            status__in=(EmployeeRequest.Status.PENDING, EmployeeRequest.Status.UNDER_REVIEW),
+        ).only("request_type", "workflow_stage").prefetch_related("approval_steps")
+        categories = Counter()
+        for record in pending:
+            if record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
+                if record.workflow_stage == EmployeeRequest.STAFF_HR_REVIEW:
+                    continue
+                category = "legacy attendance route"
+            elif record.workflow_stage in ("xefe_review", "director") and any(
+                step.decision == RequestApproval.Decision.PENDING
+                and step.step_number == (1 if record.workflow_stage == "xefe_review" else 2)
+                for step in record.approval_steps.all()
+            ):
+                continue
+            else:
+                category = "unresolved Xefe/Director route"
+            categories[(category, record.get_request_type_display(), record.workflow_stage or "unset")] += 1
+        for (category, request_type, stage), count in sorted(categories.items()):
+            self.stdout.write(f"{category} | {request_type} | {stage} | {count}")
+        self.stdout.write(f"Pending requests needing a separate routing decision: {sum(categories.values())}")

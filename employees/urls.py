@@ -13,6 +13,7 @@ urlpatterns = [
     path("<int:pk>/", views.EmployeeDetailView.as_view(), name="employee-detail"),
     path("<int:pk>/edit/", views.EmployeeUpdateView.as_view(), name="employee-update"),
     path("certifications/<int:pk>/download/", views.EmployeeCertificationDownloadView.as_view(), name="certification-download"),
+    path("certifications/<int:pk>/delete/", views.EmployeeSelfServiceCertificationDeleteView.as_view(), name="certification-delete"),
     path("assignments/", views.AssignmentListView.as_view(), name="assignment-list"),
     path("assignments/create/", views.AssignmentCreateView.as_view(), name="assignment-create"),
     path("assignments/<int:pk>/", views.AssignmentDetailView.as_view(), name="assignment-detail"),

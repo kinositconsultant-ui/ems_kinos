@@ -98,6 +98,15 @@ class EmployeeRequest(models.Model):
         REJECTED = "rejected", "Rejected"
         CANCELLED = "cancelled", "Cancelled"
 
+    SUBMITTABLE_TYPES = (RequestType.LEAVE, RequestType.BUSINESS_TRIP)
+
+    DIRECT_HR_TYPES = frozenset((
+        RequestType.ABSENCE_PERMISSION, RequestType.LATE_ARRIVAL,
+        RequestType.EARLY_DEPARTURE, RequestType.ATTENDANCE_CORRECTION,
+        RequestType.OVERTIME,
+    ))
+    STAFF_HR_REVIEW = "staff_hr_review"
+
     class DurationType(models.TextChoices):
         FULL_DAY = "full_day", "Full day"
         HALF_DAY = "half_day", "Half day"
@@ -140,6 +149,7 @@ class EmployeeRequest(models.Model):
     requested_check_in_at = models.DateTimeField(null=True, blank=True)
     requested_check_out_at = models.DateTimeField(null=True, blank=True)
     reason = models.TextField()
+    travel_destination = models.CharField(max_length=255, blank=True)
     attachment = models.FileField(upload_to="employee_requests/%Y/%m/", null=True, blank=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
     submitted_by = models.ForeignKey(
@@ -165,6 +175,8 @@ class EmployeeRequest(models.Model):
     def clean(self):
         super().clean()
         errors = {}
+        if self._state.adding and self.request_type and self.request_type not in self.SUBMITTABLE_TYPES:
+            errors["request_type"] = "New requests must be Leave or Business Trip."
         if (
             self.start_date is not None
             and self.end_date is not None
@@ -202,6 +214,9 @@ class EmployeeRequest(models.Model):
         if self.request_type == self.RequestType.LEAVE:
             if not self.leave_type_id:
                 errors["leave_type"] = "Leave requests must specify a leave type."
+        elif self.request_type == self.RequestType.BUSINESS_TRIP:
+            if self._state.adding and not self.travel_destination.strip():
+                errors["travel_destination"] = "Enter the travel destination."
         elif self.request_type == self.RequestType.ATTENDANCE_CORRECTION:
             if not self.attendance_record_id:
                 errors["attendance_record"] = "Correction requests must identify the attendance record."
@@ -234,7 +249,7 @@ class EmployeeRequest(models.Model):
             ):
                 errors["leave_type"] = "Leave type is not relevant for this request type."
 
-        if self.request_type in (self.RequestType.LEAVE, self.RequestType.ABSENCE_PERMISSION) and employee is not None:
+        if self.is_leave_request and employee is not None and self.start_date and self.end_date:
             overlapping = EmployeeRequest.objects.filter(
                 employee_assignment__employee=employee,
                 request_type__in=[self.RequestType.LEAVE, self.RequestType.ABSENCE_PERMISSION],

@@ -28,7 +28,19 @@ class AuditLogListView(LoginRequiredMixin, PermissionRequiredMixin, ListView):
         return super().get(request, *args, **kwargs)
 
     def get_queryset(self):
+        from core.permissions import (
+            is_employee_group_user, is_executive_institution_user, is_xefe_user,
+            scope_organizational_queryset,
+        )
+
+        user = self.request.user
         queryset = AuditLog.objects.select_related("actor_user", "office")
+        if is_employee_group_user(user):
+            queryset = queryset.filter(actor_user=user)
+        if is_xefe_user(user) and not is_executive_institution_user(user):
+            # Audit rows carry office attribution and may contain data from any department.
+            return queryset.none()
+        queryset = scope_organizational_queryset(user, queryset, "office_id")
         form = getattr(self, "filter_form", self.get_filter_form())
         if form.is_valid():
             data = form.cleaned_data

@@ -39,19 +39,12 @@ def offices_for_user(user):
     """
     from organization.models import Office
 
-    if not user.is_authenticated:
-        return Office.objects.none()
-    if is_executive_institution_user(user):
-        scope, _error = resolve_executive_institution_scope(user)
-        if scope is None:
-            return Office.objects.none()
-        return scope["offices_qs"]
-    if is_branch_hr_user(user):
-        office = resolve_branch_hr_office(user)
-        if office is None:
-            return Office.objects.none()
-        return Office.objects.filter(pk=office.pk)
+    offices = organizational_offices(user)
+    if offices is not None:
+        return offices
     return Office.objects.filter(is_active=True).order_by("office_name")
+
+
 def resolve_hr_office(user):
     if not is_hr_user(user):
         return None
@@ -137,8 +130,10 @@ def current_primary_assignment(employee):
 def role_assignment_for_user(user):
     if not getattr(user, "is_authenticated", False) or getattr(user, "is_superuser", False):
         return None
+    from employees.models import Employee
+
     employee = get_linked_employee(user)
-    if employee is None:
+    if employee is None or employee.employment_status != Employee.EmploymentStatus.ACTIVE:
         return None
     return current_primary_assignment(employee)
 
@@ -154,7 +149,9 @@ def resolve_director_office(user):
     if not user_has_exact_group(user, DIRECTOR_GROUP):
         return None
     assignment = role_assignment_for_user(user)
-    return assignment.position.office if assignment is not None else None
+    if assignment is None or not assignment.position.is_active or not assignment.position.office.is_active:
+        return None
+    return assignment.position.office
 
 
 def resolve_xefe_assignment(user):
@@ -166,25 +163,54 @@ def resolve_xefe_assignment(user):
     position = assignment.position
     if (
         not position.is_management
+        or not position.is_active
+        or not position.office.is_active
         or position.department_id is None
         or position.office_id != position.department.office_id
+        or not position.department.is_active
     ):
         return None
     return assignment
 
 
-def resolve_staff_hr_office(user):
-    """Resolve the authorized office for a Staff HR user.
-
-    Returns the Office object from the user's current primary assignment,
-    or None if the profile/assignment is missing, invalid, or ambiguous.
-    Uses the project's existing date/status rules for current assignments.
-    Does not fall back to historical assignments or grant global access.
-    """
+def staff_hr_scope(user):
+    """Resolve Staff HR's branch and explain an unresolved configuration."""
     if not user_has_exact_group(user, STAFF_HR_GROUP):
-        return None
-    assignment = role_assignment_for_user(user)
-    return assignment.position.office if assignment is not None else None
+        return None, "Assign the account to the exact Staff HR group if it is intended for Staff HR."
+    if user.is_superuser:
+        return None, "Superusers use administrative access."
+    if not user.is_active:
+        return None, "The account is inactive. Ask an administrator to review its status."
+    employee = get_linked_employee(user)
+    if employee is None:
+        return None, "Ask an administrator to link this account to an employee profile."
+    from employees.models import Employee, EmployeeAssignment
+
+    if employee.employment_status != Employee.EmploymentStatus.ACTIVE:
+        return None, "The linked employee profile is inactive. Ask an administrator to review its employment status."
+    candidates = list(
+        effective_primary_assignments().filter(employee=employee).select_related("position__office")[:2]
+    )
+    if len(candidates) > 1:
+        return None, "Multiple current primary assignments overlap. Ask an administrator to correct the assignment dates."
+    if not candidates:
+        today = timezone.localdate()
+        if employee.contract_end_date and employee.contract_end_date < today:
+            return None, "The linked employee contract has expired. Ask an administrator to review the contract dates."
+        primary = EmployeeAssignment.objects.filter(employee=employee, is_primary=True)
+        if not primary.exists():
+            return None, "No primary assignment is recorded. Ask an administrator to set the employee?s primary placement."
+        if not primary.filter(start_date__lte=today).exists():
+            return None, "The primary assignment has not started. Ask an administrator to review the start date."
+        return None, "The primary assignment has expired. Ask an administrator to review the assignment dates."
+    office = candidates[0].position.office
+    if not office or not office.is_active or not candidates[0].position.is_active:
+        return None, "The primary assignment needs an active position in an active branch. Ask an administrator to review the placement."
+    return office, None
+
+
+def resolve_staff_hr_office(user):
+    return staff_hr_scope(user)[0]
 
 
 def _normalized_group_names(user):
@@ -198,36 +224,20 @@ def _normalized_group_names(user):
 
 
 def is_employee_group_user(user):
-    """True for users whose only role is the existing Employee group.
-
-    Higher-privilege users (superusers, HR Office, staff, or users with any
-    additional group) keep their existing dashboard behaviour.
-    """
-    if not getattr(user, "is_authenticated", False):
-        return False
-    if getattr(user, "is_superuser", False):
-        return False
-    if getattr(user, "is_staff", False):
-        return False
-    if is_hr_user(user):
+    """Recognize self-service unless the account has an explicit organizational role."""
+    if not getattr(user, "is_authenticated", False) or user.is_superuser:
         return False
     names = _normalized_group_names(user)
-    employee_groups = names & EMPLOYEE_GROUP_NAMES
-    if not employee_groups:
-        return False
-    if names - employee_groups:
-        return False
-    return True
+    roles = {HR_GROUP_NAME, STAFF_HR_GROUP, DIRECTOR_GROUP, XEFE_GROUP, IT_ADMIN_GROUP, MINISTRO_GROUP, VICE_GROUP}
+    return bool(names & EMPLOYEE_GROUP_NAMES) and not names.intersection(name.lower() for name in roles)
 
 
 def get_linked_employee(user):
     """Compatibility accessor: returns the Employee linked to this User, or None.
     Uses UserEmployeeLink (supports one employee with multiple user accounts)."""
-    try:
-        from employees.models import get_linked_employee as _get
-        return _get(user)
-    except Exception:
-        return getattr(user, "employee_profile", None)
+    from employees.models import get_linked_employee as resolve_employee
+
+    return resolve_employee(user)
 
 
 def resolve_employee_assignment(user):
@@ -300,6 +310,7 @@ def is_xefe_user(user):
 def is_staff_hr_user(user):
     return bool(getattr(user, "is_authenticated", False)
                 and not getattr(user, "is_superuser", False)
+                and not is_it_admin_user(user)
                 and user_has_exact_group(user, STAFF_HR_GROUP))
 
 
@@ -318,7 +329,7 @@ def is_it_admin_user(user):
 
 
 def is_branch_hr_user(user):
-    return is_staff_hr_user(user) or is_hr_user(user)
+    return not is_it_admin_user(user) and (is_staff_hr_user(user) or is_hr_user(user))
 
 
 def is_executive_institution_user(user):
@@ -409,3 +420,70 @@ def staff_hr_employee_ids(user):
     return EmployeeAssignment.objects.filter(
         position__office=office, is_primary=True, start_date__lte=today,
     ).filter(Q(end_date__isnull=True) | Q(end_date__gte=today)).values("employee_id") if office else EmployeeAssignment.objects.none().values("employee_id")
+
+
+def organizational_offices(user):
+    """Return authorized offices, or None for explicitly unrestricted administrators."""
+    from organization.models import Office
+
+    if not getattr(user, "is_authenticated", False):
+        return Office.objects.none()
+    if user.is_superuser or is_it_admin_user(user):
+        return None
+    if is_executive_institution_user(user):
+        scope, _ = resolve_executive_institution_scope(user)
+        return scope["offices_qs"] if scope else Office.objects.none()
+    if is_xefe_user(user):
+        assignment = resolve_xefe_assignment(user)
+        office = assignment.position.office if assignment else None
+    elif is_director_user(user):
+        office = resolve_director_office(user)
+    elif is_branch_hr_user(user):
+        office = resolve_branch_hr_office(user)
+    elif is_employee_group_user(user):
+        office = resolve_employee_office(user)
+    else:
+        return Office.objects.none()
+    return Office.objects.filter(pk=office.pk) if office else Office.objects.none()
+
+
+def has_organizational_scope(user):
+    offices = organizational_offices(user)
+    return offices is None or offices.exists()
+
+
+def scope_organizational_queryset(user, queryset, office_lookup, department_lookup=None):
+    offices = organizational_offices(user)
+    if offices is None:
+        return queryset
+    queryset = queryset.filter(**{f"{office_lookup}__in": offices})
+    if department_lookup and is_xefe_user(user) and not is_executive_institution_user(user):
+        assignment = resolve_xefe_assignment(user)
+        if assignment is None:
+            return queryset.none()
+        queryset = queryset.filter(**{department_lookup: assignment.position.department_id})
+    return queryset
+
+
+def parse_record_id(value):
+    """Validate an integer query-string ID within Django's signed bigint range."""
+    if not value or len(value) > 19 or not value.isascii() or not value.isdecimal():
+        return None
+    pk = int(value)
+    return pk if 0 < pk <= 2**63 - 1 else None
+
+
+def scope_assignments(user, queryset):
+    if is_employee_group_user(user):
+        assignment = resolve_employee_assignment(user)
+        return queryset.filter(employee_id=assignment.employee_id) if assignment else queryset.none()
+    return scope_organizational_queryset(user, queryset, "position__office_id", "position__department_id")
+
+
+def scope_employees(user, queryset):
+    if is_employee_group_user(user):
+        assignment = resolve_employee_assignment(user)
+        return queryset.filter(pk=assignment.employee_id) if assignment else queryset.none()
+    if organizational_offices(user) is None:
+        return queryset
+    return queryset.filter(pk__in=scope_assignments(user, effective_primary_assignments()).values("employee_id"))

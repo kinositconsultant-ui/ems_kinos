@@ -27,14 +27,14 @@ from employees.models import Employee
 from core.permissions import (
     DIRECTOR_GROUP,
     STAFF_HR_GROUP,
-    XEFE_GROUP,
     is_branch_hr_user,
     is_executive_institution_user,
     is_it_admin_user,
+    is_xefe_user,
     resolve_branch_hr_office,
     resolve_director_office,
     resolve_executive_institution_scope,
-    resolve_staff_hr_office,
+    staff_hr_scope,
     resolve_xefe_assignment,
     user_has_exact_group,
 )
@@ -87,10 +87,19 @@ def resolve_scope(user):
             "scope_label": f"Institution: {getattr(institution, 'institution_name', '')} (all authorized branches)",
             "scope_available": True, "scope_unavailable_reason": None,
         }
+    if is_xefe_user(user):
+        assignment = resolve_xefe_assignment(user)
+        if assignment is None:
+            return _unavailable("Xefe_Departamentu", "Your department leadership assignment could not be resolved. Ask an administrator to configure your management position.")
+        office = assignment.position.office
+        department = assignment.position.department
+        if department is None or getattr(department, "office_id", None) != getattr(office, "pk", None):
+            return _unavailable("Xefe_Departamentu", "Your position is not linked to a department in your authorized branch office.")
+        return {"role": "xefe", "office": office, "department": department, "institution": None, "scope_kind": "department", "scope_label": f"Branch: {office.office_name} · Department: {department.department_name}", "scope_available": True, "scope_unavailable_reason": None}
     if user_has_exact_group(user, STAFF_HR_GROUP):
-        office = resolve_staff_hr_office(user)
+        office, reason = staff_hr_scope(user)
         if office is None:
-            return _unavailable("Staff HR", "Your Staff HR branch scope could not be resolved. Ask an administrator to link your position to a branch office.")
+            return _unavailable("Staff HR", reason)
         return {"role": "staff_hr", "office": office, "department": None, "institution": None, "scope_kind": "branch", "scope_label": f"Branch: {office.office_name}", "scope_available": True, "scope_unavailable_reason": None}
     if is_branch_hr_user(user):
         office = resolve_branch_hr_office(user)
@@ -102,16 +111,7 @@ def resolve_scope(user):
         if office is None:
             return _unavailable("Director", "Your Director branch scope could not be resolved. Ask an administrator to link your position to a branch office.")
         return {"role": "director", "office": office, "department": None, "institution": None, "scope_kind": "branch", "scope_label": f"Branch: {office.office_name}", "scope_available": True, "scope_unavailable_reason": None}
-    if user_has_exact_group(user, XEFE_GROUP):
-        assignment = resolve_xefe_assignment(user)
-        if assignment is None:
-            return _unavailable("Xefe_Departamentu", "Your department leadership assignment could not be resolved. Ask an administrator to configure your management position.")
-        office = assignment.position.office
-        department = assignment.position.department
-        if department is None or getattr(department, "office_id", None) != getattr(office, "pk", None):
-            return _unavailable("Xefe_Departamentu", "Your position is not linked to a department in your authorized branch office.")
-        return {"role": "xefe", "office": office, "department": department, "institution": None, "scope_kind": "department", "scope_label": f"Branch: {office.office_name} · Department: {department.department_name}", "scope_available": True, "scope_unavailable_reason": None}
-    return _unavailable("Account", "No verified organizational scope is configured for this account. Ask an administrator to configure an authorized branch/department or institution scope.")
+    return _unavailable("Account", "No verified organizational scope is configured for this account. Ask an administrator to verify your role group and authorized placement. Staff HR accounts must belong to the exact Staff HR group.")
 
 
 def _active_assignment_q(today):
@@ -123,18 +123,18 @@ def _active_assignment_q(today):
 
 
 def _scope_employee_qs(queryset, scope, today, *, office_id=None, department_id=None):
-    queryset = queryset.filter(_active_assignment_q(today))
+    assignments = _active_assignment_q(today)
     if scope["scope_kind"] == "institution":
-        queryset = queryset.filter(assignments__position__office__in=scope["institution_offices_qs"])
-        if office_id:
-            queryset = queryset.filter(assignments__position__office_id=office_id)
-    elif scope.get("office") is not None:
-        queryset = queryset.filter(assignments__position__office=scope["office"])
-    if scope.get("department") is not None:
-        queryset = queryset.filter(assignments__position__department=scope["department"])
-    elif department_id:
-        queryset = queryset.filter(assignments__position__department_id=department_id)
-    return queryset.distinct()
+        assignments &= Q(assignments__position__office__in=scope["institution_offices_qs"])
+    scope_office = scope.get("office")
+    selected_office = scope_office.pk if scope_office is not None else office_id
+    if selected_office is not None:
+        assignments &= Q(assignments__position__office_id=selected_office)
+    scope_department = scope.get("department")
+    selected_department = scope_department.pk if scope_department is not None else department_id
+    if selected_department is not None:
+        assignments &= Q(assignments__position__department_id=selected_department)
+    return queryset.filter(assignments).distinct()
 
 
 def _scope_attendance_qs(queryset, scope, *, office_id=None, department_id=None):
@@ -433,7 +433,7 @@ def _comparison_widget(rec_qs, scope, office_id, department_id):
     else:
         return None
     # Present = records with a valid Check In (first_check_in_at IS NOT NULL)
-    present_filter = Q(first_check_in_at__isnull=False)
+    present_filter = Q(first_check_in_at__isnull=False) & ~Q(status=AttendanceRecord.Status.ON_LEAVE)
     rows = [r for r in rec_qs.values(group_field).annotate(total=Count("pk"), present=Count("pk", filter=present_filter), late=Count("pk", filter=Q(status=AttendanceRecord.Status.LATE)), absent=Count("pk", filter=Q(status=AttendanceRecord.Status.ABSENT)), incomplete=Count("pk", filter=Q(status=AttendanceRecord.Status.INCOMPLETE))).order_by("-total", group_field)[:12] if r.get(group_field)]
     if not rows:
         return {"title": title, "subtitle": subtitle, "svg": None, "table": _simple_table([entity, "Records"], [["No records", 0]], caption=title), "authorized": True, "empty": True}
@@ -567,7 +567,7 @@ def build_dashboard_context(request):
         )
         # Present = records with a valid Check In (first_check_in_at IS NOT NULL)
         # This includes PRESENT, LATE, and INCOMPLETE statuses
-        present_filter = Q(first_check_in_at__isnull=False)
+        present_filter = Q(first_check_in_at__isnull=False) & ~Q(status=AttendanceRecord.Status.ON_LEAVE)
         counts = rec_qs.aggregate(
             present_checked_in=Count("id", filter=present_filter),
             **{AttendanceRecord.Status.PRESENT: Count("id", filter=Q(status=AttendanceRecord.Status.PRESENT)),
@@ -587,6 +587,7 @@ def build_dashboard_context(request):
             _kpi("Present", counts["present_checked_in"] or 0, unit="attendance records", icon="bi bi-check-circle-fill", color="green", url=_safe_url("attendance:report-daily", {**report_params, "present": "true"}), note="Checked in (Present, Late, or Incomplete)"),
             _kpi("Late", counts[AttendanceRecord.Status.LATE] or 0, unit="attendance records", icon="bi bi-clock-history", color="amber", url=_status_report_url(AttendanceRecord.Status.LATE)),
             _kpi("Absent", counts[AttendanceRecord.Status.ABSENT] or 0, unit="attendance records", icon="bi bi-x-circle-fill", color="red", url=_status_report_url(AttendanceRecord.Status.ABSENT), note="Recorded Absent status only; missing records not auto-counted"),
+            _kpi("On leave", counts[AttendanceRecord.Status.ON_LEAVE] or 0, unit="attendance records", icon="bi bi-calendar-check", color="cyan", url=_status_report_url(AttendanceRecord.Status.ON_LEAVE)),
             _kpi("Incomplete", counts[AttendanceRecord.Status.INCOMPLETE] or 0, unit="attendance records", icon="bi bi-exclamation-circle-fill", color="cyan", url=_status_report_url(AttendanceRecord.Status.INCOMPLETE)),
         ])
         rows, total = _status_rows_from_counts(counts)
@@ -608,7 +609,7 @@ def build_dashboard_context(request):
                 "employee_id": getattr(employee, "employee_id", "") or "—",
                 "employee_name": getattr(employee, "full_name", "") or "—",
                 "department": getattr(department_obj, "department_name", None) or "—",
-                "work_date": r.schedule.work_date, "status": r.get_status_display(), "status_code": r.status, "url": detail_url,
+                "work_date": r.schedule.work_date, "status": r.attendance_status_label, "status_code": r.status, "url": detail_url,
             })
         context["recent_records"] = recent_rows
     else:
