@@ -1,3 +1,15 @@
+/* Let the screen card follow its content and keep the QR in document flow. */
+.employee-id-card-printable .employee-id-card-body {
+    flex: 0 0 auto;
+}
+
+@media screen {
+    .employee-id-card-printable:not(.employee-id-card-print-sizing) {
+        height: auto;
+        min-height: 0;
+    }
+}
+
 /* Use the same card dimensions during beforeprint and in the print layout. */
 .employee-id-card-printable.employee-id-card-print-sizing {
     box-sizing: border-box;
@@ -11,17 +23,19 @@
 .employee-id-card-print-sizing .employee-id-card-header {
     flex-shrink: 0;
 }
-.employee-id-card-print-sizing .eid-id {
+.employee-id-card-printable .eid-id {
     box-sizing: border-box;
     max-width: 100%;
     overflow-wrap: anywhere;
     text-align: center;
 }
-.employee-id-card-print-sizing .eid-meta strong {
+.employee-id-card-printable .eid-meta strong {
     min-width: 0;
 }
 
 .employee-id-card-print-sizing .employee-id-card-body {
+    flex-grow: 1;
+    justify-content: space-evenly;
     zoom: var(--eid-print-body-scale, 1);
 }
 
