@@ -1,4 +1,5 @@
-﻿from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user_model
+from django.contrib.staticfiles import finders
 from django.test import TestCase
 from datetime import timedelta
 
@@ -468,9 +469,14 @@ class EmployeeDashboardTests(TestCase):
         self.assertEqual(response.status_code, 200)
         content = response.content.decode()
         self.assertIn("print-id-card", content)
-        self.assertIn("employee_id_card_print.css", content)
         self.assertIn("employee-id-card-printable", content)
-        self.assertIn("employee_id_card_print.js", content)
+        for asset in (
+            "employees/css/employee_id_card_print.css",
+            "employees/js/employee_id_card_print.js",
+        ):
+            with self.subTest(asset=asset):
+                self.assertIn(asset, content)
+                self.assertIsNotNone(finders.find(asset), f"Missing static asset: {asset}")
         self.assertRegex(
             content,
             r'<section class="card emp-card mb-3">\s*'

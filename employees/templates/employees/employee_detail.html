@@ -10,7 +10,7 @@
 
 {% block content %}
     <link rel="stylesheet" href="{% static 'employees/css/employee_id_card.css' %}">
-    <link rel="stylesheet" href="{% static 'employees/css/employee_id_card_print.css' %}" media="print">
+    <link rel="stylesheet" href="{% static 'employees/css/employee_id_card_print.css' %}">
     <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3 no-print">
         <div>
             <h1 class="h3 fw-semibold mb-1">{{ object.full_name }}</h1>
@@ -181,4 +181,9 @@
         </div>
     </div>
 
+{% endblock %}
+
+{% block extra_js %}
+    {{ block.super }}
+    <script src="{% static 'employees/js/employee_id_card_print.js' %}"></script>
 {% endblock %}
