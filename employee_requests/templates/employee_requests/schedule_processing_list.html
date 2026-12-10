@@ -28,7 +28,7 @@
                         <td>{{ item.start_date }} &ndash; {{ item.end_date }}</td>
                         <td>{{ item.final_decision_at|default:"&mdash;" }}</td>
                         <td>{% if item.schedule_processed_at %}<span class="badge text-bg-secondary">Processed</span><div class="small text-body-secondary">{{ item.schedule_processed_at }}{% if item.schedule_processed_by %} · {{ item.schedule_processed_by }}{% endif %}</div>{% else %}<span class="badge text-bg-info">Waiting for Processing</span>{% endif %}</td>
-                        <td><a class="btn btn-sm btn-outline-primary" href="{% url 'employee_requests:request-detail' item.pk %}">{% if item.schedule_processed_at %}View request{% else %}Review processing{% endif %}</a></td>
+                        <td><a class="btn btn-sm btn-outline-primary" href="{% url 'employee_requests:request-detail' item.pk %}">{% if item.processing_actionable %}Review processing{% else %}View request{% endif %}</a></td>
                     </tr>
                 {% endfor %}
                 </tbody></table></div>

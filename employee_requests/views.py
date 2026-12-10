@@ -33,7 +33,9 @@ from core.permissions import (
 from .models import EmployeeRequest, LeaveType, Notification, RequestApproval
 
 
+from . import workflows
 from .workflow_permissions import (
+    can_cancel_request,
     can_process_request, can_review_as_staff_hr, can_submit_employee_request, has_read_only_request_role,
     is_read_only_reviewer,
     is_request_owner,
@@ -189,7 +191,7 @@ def can_access_approval_inbox(user):
     # the Staff HR schedule-processing capability. The model permission alone
     # never grants inbox authority, so an Employee-only account that merely
     # holds view_requestapproval is denied here (and the menu stays hidden).
-    if staff_hr_processing_enabled(user):
+    if staff_hr_processing_enabled(user) or workflows.account_tasks(user):
         return True
     return bool(
         user.has_perm("employee_requests.view_requestapproval")
@@ -210,6 +212,8 @@ def can_decide_request_approval(user, approval):
     if approval.decision != RequestApproval.Decision.PENDING or approval.approver_id != user.pk:
         return False
     request_record = approval.request
+    if request_record.workflow_version_id:
+        return False
     if is_request_owner(user, request_record):
         return False
     if request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
@@ -641,19 +645,7 @@ class RequestListView(RequestAccessMixin, ListView):
                     ),
                     None,
                 ),
-                "can_cancel": (
-                    item.status == EmployeeRequest.Status.PENDING
-                    and not item.approval_steps.all()
-                    and (
-                        item.submitted_by_id == self.request.user.pk
-                        or (
-                            self.request.user.is_superuser
-                            and self.request.user.has_perm(
-                                "employee_requests.change_employeerequest"
-                            )
-                        )
-                    )
-                ),
+                "can_cancel": can_cancel_request(self.request.user, item),
                 "can_decide": can_decide_request_approval(self.request.user, next(
                     (a for a in item.approval_steps.all()
                      if a.approver_id == self.request.user.pk
@@ -765,6 +757,13 @@ class RequestDetailView(RequestAccessMixin, DetailView):
             )
         return queryset
 
+    def get_object(self, queryset=None):
+        user = self.request.user
+        for task in workflows.account_tasks(user):
+            if task.request_id == self.kwargs["pk"]:
+                return task.request
+        return super().get_object(queryset)
+
     def _get_review_task(self, request_record):
         from core.permissions import XEFE_GROUP, DIRECTOR_GROUP, resolve_xefe_assignment
 
@@ -832,20 +831,7 @@ class RequestDetailView(RequestAccessMixin, DetailView):
                 and request_record.submitted_by_id == self.request.user.pk
                 and self.request.user.has_perm("employee_requests.change_employeerequest")
             ),
-            can_cancel=(
-                not is_read_only_reviewer(self.request.user, request_record)
-                and request_record.status == EmployeeRequest.Status.PENDING
-                and not request_record.approval_steps.exists()
-                and (
-                    request_record.submitted_by_id == self.request.user.pk
-                    or (
-                        self.request.user.is_superuser
-                        and self.request.user.has_perm(
-                            "employee_requests.change_employeerequest"
-                        )
-                    )
-                )
-            ),
+            can_cancel=can_cancel_request(self.request.user, request_record),
             show_task_link=review_task is not None,
             task_url=(
                 reverse("employee_requests:approval-detail", args=[review_task.pk])
@@ -873,6 +859,17 @@ class RequestDetailView(RequestAccessMixin, DetailView):
                 and request_record.schedule_processed_at is None
             ),
         )
+        if request_record.workflow_version_id:
+            tasks = list(request_record.workflow_tasks.select_related("step").prefetch_related("events__actor"))
+            for task in tasks:
+                task.issue = workflows.routing_issue(task)
+            context.update(
+                workflow_tasks=tasks,
+                active_workflow_task=next((task for task in tasks if workflows.can_act(self.request.user, task)), None),
+                reassignable_task=next((task for task in tasks if workflows.can_reassign(self.request.user, task)), None),
+                can_edit=context["can_edit"] and not workflows.read_only(self.request.user) and workflows.editable(request_record),
+                can_process_schedule=context["can_process_schedule"] and workflows.processing_allowed(self.request.user, request_record),
+            )
         return context
 
 
@@ -887,27 +884,11 @@ class RequestCancelView(LoginRequiredMixin, View):
             pk=self.kwargs["pk"],
         )
 
-    def _can_cancel(self, request_record):
-        return (
-            not is_read_only_reviewer(self.request.user, request_record)
-            and request_record.status == EmployeeRequest.Status.PENDING
-            and not request_record.approval_steps.exists()
-            and (
-                request_record.submitted_by_id == self.request.user.pk
-                or (
-                    self.request.user.is_superuser
-                    and self.request.user.has_perm(
-                        "employee_requests.change_employeerequest"
-                    )
-                )
-            )
-        )
-
     def get(self, request, *args, **kwargs):
         request_record = self.get_object()
-        if not self._can_cancel(request_record):
+        if not can_cancel_request(request.user, request_record):
             raise PermissionDenied(
-                "Only the submitter can cancel a pending request before approval steps are assigned."
+                "Only the submitter can cancel a pending request before the applicable workflow cutoff."
             )
         return render(
             request,
@@ -926,19 +907,25 @@ class RequestCancelView(LoginRequiredMixin, View):
 
     def post(self, request, *args, **kwargs):
         request_record = self.get_object()
-        if not self._can_cancel(request_record):
+        if not can_cancel_request(request.user, request_record):
             raise PermissionDenied(
-                "Only the submitter can cancel a pending request before approval steps are assigned."
+                "Only the submitter can cancel a pending request before the applicable workflow cutoff."
             )
         with transaction.atomic():
             request_record = EmployeeRequest.objects.select_for_update().select_related(
                 "employee_assignment__position__office"
             ).get(pk=request_record.pk)
-            if not self._can_cancel(request_record):
+            if not can_cancel_request(request.user, request_record):
                 raise PermissionDenied("This request can no longer be cancelled.")
             previous_status = request_record.status
             request_record.status = EmployeeRequest.Status.CANCELLED
             request_record.save(update_fields=["status", "updated_at"])
+            if request_record.workflow_version_id:
+                for task in request_record.workflow_tasks.all():
+                    task.accounts.filter(active=True).update(active=False)
+                    task.state = workflows.State.CLOSED
+                    task.save(update_fields=["state"])
+                    task.events.create(actor=request.user, kind="cancelled")
             log_action(
                 actor_user=request.user,
                 office=request_record.employee_assignment.position.office,
@@ -973,6 +960,19 @@ class RequestFormContextMixin:
         return context
 
     def form_valid(self, form):
+        from django.core.exceptions import ValidationError
+
+        try:
+            return self.save_request(form)
+        except ValidationError as exc:
+            form.add_error(None, exc)
+            return self.form_invalid(form)
+
+    def save_request(self, form):
+        from django.core.exceptions import ValidationError
+
+        from .workflow_lock import lock_workflow_writes
+
         if form.instance.pk:
             if form.instance.status != EmployeeRequest.Status.PENDING or (
                 form.instance.forwarded_at is not None
@@ -1007,21 +1007,52 @@ class RequestFormContextMixin:
                     or locked.workflow_stage == EmployeeRequest.STAFF_HR_REVIEW
                 ):
                     raise PermissionDenied("This request cannot be edited in its current workflow.")
+                if locked.workflow_version_id:
+                    category = form.instance.leave_type.category if form.instance.leave_type_id else ""
+                    if (
+                        workflows.read_only(self.request.user) or not workflows.editable(locked)
+                        or ("leave_type" in form.changed_data and category != locked.workflow_category)
+                    ):
+                        form.add_error(None, "This edit would change the submitted workflow category or an action has already been recorded.")
+                        return self.form_invalid(form)
+                    form.instance.workflow_version_id = locked.workflow_version_id
+                    form.instance.workflow_category = locked.workflow_category
+                    form.instance.workflow_department_id = locked.workflow_department_id
+                    form.instance.workflow_position_id = locked.workflow_position_id
             else:
+                # Serialize selecting a version with publication, binding replacement, and retirement.
+                lock_workflow_writes()
                 form.instance.branch = form.instance.employee_assignment.position.office
-                reviewers = [
-                    user for user in eligible_xefe_for_request(form.instance)
-                    if not is_request_owner(user, form.instance)
-                ]
-                if len(reviewers) != 1:
-                    form.add_error(None, (
-                        "Request routing is not configured: exactly one eligible Xefe must be "
-                        "assigned to the request's office and department."
-                    ))
-                    return self.form_invalid(form)
+                version = workflows.select_version(form.instance)
+                if version is not None:
+                    form.instance.workflow_version = version
+                    form.instance.workflow_stage = "versioned"
+                    form.instance.workflow_category = form.instance.leave_type.category if form.instance.leave_type_id else ""
+                    form.instance.workflow_department = form.instance.employee_assignment.position.department
+                    form.instance.workflow_position = form.instance.employee_assignment.position
+                    reviewers = []
+                else:
+                    reviewers = [
+                        user for user in eligible_xefe_for_request(form.instance)
+                        if not is_request_owner(user, form.instance)
+                    ]
+                    if len(reviewers) != 1:
+                        form.add_error(None, (
+                            "Request routing is not configured: exactly one eligible Xefe must be "
+                            "assigned to the request's office and department."
+                        ))
+                        return self.form_invalid(form)
 
             response = super().form_valid(form)
             if not is_update:
+                if self.object.workflow_version_id:
+                    try:
+                        workflows.initialize(self.object)
+                    except ValidationError:
+                        form.instance.pk = None
+                        form.instance._state.adding = True
+                        self.object = None
+                        raise
                 for reviewer in reviewers:
                     RequestApproval.objects.get_or_create(
                         request=self.object,
@@ -1173,6 +1204,14 @@ class PendingApprovalListView(LoginRequiredMixin, View):
         user = request.user
         has_approval = user.has_perm("employee_requests.view_requestapproval")
         has_processing = staff_hr_processing_enabled(user)
+        tasks = workflows.account_tasks(user)
+        if tasks:
+            return render(request, "employee_requests/workflow_inbox.html", {
+                "page_title": "Approval Inbox", "tasks": tasks, "has_processing": has_processing,
+                "legacy_tasks": scoped_approval_tasks(user, RequestApproval.objects.all()).filter(
+                    decision=RequestApproval.Decision.PENDING,
+                ).exists(),
+            })
         if not (user.is_superuser or has_approval or has_processing):
             raise PermissionDenied
         from core.permissions import DIRECTOR_GROUP, XEFE_GROUP
@@ -1409,8 +1448,8 @@ class RequestForwardView(RequestAccessMixin, View):
         with transaction.atomic():
             request_record = EmployeeRequest.objects.select_for_update().get(pk=request_record.pk)
             approval = RequestApproval.objects.select_for_update().get(pk=approval.pk)
-            if request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
-                raise PermissionDenied("This request cannot be forwarded to Director.")
+            if request_record.workflow_version_id or request_record.request_type in EmployeeRequest.DIRECT_HR_TYPES:
+                raise PermissionDenied("This request does not use legacy forwarding.")
             if approval.decision != RequestApproval.Decision.PENDING:
                 raise PermissionDenied("This request has already been forwarded or reviewed.")
             if request_record.status != EmployeeRequest.Status.PENDING or request_record.workflow_stage != "xefe_review":
@@ -1479,10 +1518,15 @@ class StaffScheduleProcessPreviewView(RequestAccessMixin, DetailView):
         context.update(
             page_title="Review Schedule Processing",
             preview=preview,
+            workflow_processing_blocked=bool(
+                self.object.workflow_version_id and not self.object.schedule_processed_at
+                and not workflows.processing_allowed(self.request.user, self.object)
+            ),
             can_confirm=(
                 self.request.user.has_perm("employee_requests.change_employeerequest")
                 and can_process_request(self.request.user, self.object)
                 and preview.can_apply
+                and (not self.object.workflow_version_id or workflows.processing_allowed(self.request.user, self.object))
             ),
         )
         return context
@@ -1623,6 +1667,11 @@ class NotificationDetailView(RequestAccessMixin, DetailView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context["action"] = "unread" if self.object.read_at else "read"
+        if self.object.request_id and self.object.request.workflow_version_id:
+            context["workflow_task"] = next(
+                (task for task in workflows.account_tasks(self.request.user) if task.request_id == self.object.request_id),
+                None,
+            )
         return context
 
 

@@ -8,6 +8,7 @@
 {% endblock %}
 
 {% block content %}
+{% if workflow_processing_blocked %}<div class="alert alert-warning">The processing step is not currently assigned to your account. Check the request workflow or contact an authorized administrator.</div>{% endif %}
 <section class="card border-0 shadow-sm mb-3">
   <div class="card-header bg-transparent border-0 pt-4 px-4">
     <h1 class="h4 fw-semibold mb-1">Review schedule processing</h1>

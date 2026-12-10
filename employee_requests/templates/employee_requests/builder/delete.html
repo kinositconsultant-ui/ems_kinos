@@ -1,0 +1,47 @@
+{% extends "employee_requests/builder/base.html" %}
+{% block page_title %}{{ deletion.label }} · Workflow Builder{% endblock %}
+{% block builder %}
+<header class="wb-heading"><div><h1>{{ deletion.label }}</h1><p>{{ version.workflow.name }}{% if not deletion.whole_workflow %} · Version {{ version.number }}{% endif %}</p></div></header>
+<section class="wb-panel">
+  {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+  {% if deletion.reason %}<p class="alert alert-warning">{{ deletion.reason }}</p>
+  {% elif deletion.archive %}<p>This removes the workflow from the active configuration list. Existing requests can continue using their assigned versions.</p>
+  {% elif deletion.whole_workflow %}<p>This permanently removes the unused workflow and its configuration. A deletion audit retains the version identifiers and publication details.</p>
+  {% else %}<p>This permanently removes this unused draft. Other versions and their history are kept.</p>{% endif %}
+  <h2>Impact</h2>
+  <ul>
+    <li>Versions: {% for target in deletion.targets %}{{ target.number }}{% if not forloop.last %}, {% endif %}{% endfor %}</li>
+    <li>Requests: {{ deletion.requests }} · Runtime steps: {{ deletion.tasks }}</li>
+    <li>Task assignments: {{ deletion.assignments }} ? Action history entries: {{ deletion.events }}</li>
+    <li>Publication records: {{ deletion.publication_count }}</li>
+    <li>Active assignments: {{ deletion.bindings|length }}</li>
+  </ul>
+  {% if deletion.allowed %}
+  <form method="post">
+    {% csrf_token %}<input type="hidden" name="confirmation" value="{{ confirmation }}">
+    {% if deletion.bindings %}
+      <h2>Routes that will stop accepting new requests</h2>
+      <ul>
+        {% for key, label in deletion.affected_routes %}
+          <li><strong>{{ label }}</strong>
+            {% if key == "leave" %} ? Leave Categories without their own published route will be blocked.
+            {% elif key == "trip" %} ? New Business Trip requests will be blocked.
+            {% else %} ? Requests in this category will be blocked, even if a Default Leave workflow exists.{% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+      <p>You can configure these routes later in Workflow Builder.</p>
+    {% endif %}
+    <div class="wb-builder-actions">
+      <a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-version' version.pk %}">Cancel</a>
+      <button class="btn {% if deletion.archive %}btn-primary{% else %}btn-danger{% endif %}">{{ deletion.label }}</button>
+    </div>
+  </form>
+  {% else %}
+  <div class="wb-builder-actions">
+    <a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-version' version.pk %}">Back to workflow</a>
+    {% if can_archive %}<a class="btn btn-primary" href="{% url 'employee_requests:workflow-archive' version.pk %}">Archive Workflow</a>{% endif %}
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

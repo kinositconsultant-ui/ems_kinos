@@ -1,0 +1,13 @@
+﻿{% if task.step.action == "forward" or task.step.action == "approve" %}
+<form method="post" class="mt-2">
+  {% csrf_token %}
+  <label class="form-label" for="workflow-note-{{ task.pk }}">Decision note</label>
+  <textarea class="form-control mb-2" id="workflow-note-{{ task.pk }}" name="decision_note" rows="2"></textarea>
+  {% if task.step.action == "forward" %}
+  <button class="btn btn-primary" formaction="{% url 'employee_requests:workflow-action' task.pk 'forwarded' %}">Review and forward</button>
+  {% else %}
+  <button class="btn btn-primary" formaction="{% url 'employee_requests:workflow-action' task.pk 'approved' %}">Approve</button>
+  <button class="btn btn-outline-danger" formaction="{% url 'employee_requests:workflow-action' task.pk 'rejected' %}">Reject</button>
+  {% endif %}
+</form>
+{% endif %}

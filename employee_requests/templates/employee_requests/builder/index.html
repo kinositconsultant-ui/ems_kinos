@@ -1,0 +1,64 @@
+{% extends "employee_requests/builder/base.html" %}
+{% block page_title %}Workflow Builder{% endblock %}
+{% block builder %}
+<header class="wb-heading">
+  <div><h1>Workflow Builder</h1><p>Manage who reviews, approves, and processes employee requests.</p></div>
+  {% if can_manage %}<a class="btn btn-primary" href="#create-workflow"><i class="bi bi-plus-lg" aria-hidden="true"></i> Create Workflow</a>{% endif %}
+</header>
+{% if unconfigured_routes %}
+<section class="alert alert-warning" aria-label="Unconfigured request routes">
+  <strong>Request routes to configure</strong>
+  <ul class="mb-1">{% for label in unconfigured_routes %}<li>{{ label }}</li>{% endfor %}</ul>
+  <p class="mb-0">Publish a workflow for an affected request type or category to reopen submissions.</p>
+</section>
+{% endif %}
+<div class="wb-index">
+<section class="wb-panel" aria-labelledby="workflow-list-title">
+  <div class="d-flex justify-content-between gap-2 flex-wrap">
+    <h2 id="workflow-list-title">{% if archived %}Archived workflows{% else %}Workflows{% endif %}</h2>
+    {% if archived %}<a href="{% url 'employee_requests:workflow-list' %}">Active workflows</a>{% else %}<a href="?archived=1">Archived workflows</a>{% endif %}
+  </div>
+  {% for workflow in workflows %}
+  <article class="wb-workflow">
+    <div class="d-flex align-items-start justify-content-between gap-2">
+      <h3>{{ workflow.name }}</h3>
+      {% if archived and can_restore_workflow %}
+      <a class="btn btn-sm btn-outline-secondary" href="{% url 'employee_requests:workflow-restore' workflow.pk %}">Restore Workflow</a>
+      {% endif %}
+      {% if can_edit and not archived %}
+      <form method="post" action="{% url 'employee_requests:workflow-edit' workflow.pk %}">
+        {% csrf_token %}<button class="btn btn-sm btn-outline-primary" aria-label="Edit Workflow {{ workflow.name }}">Edit Workflow</button>
+      </form>
+      {% endif %}
+    </div>
+    <ul class="wb-versions">
+      {% for version in workflow.versions.all %}
+      <li>
+        <div><strong>Version {{ version.number }}</strong>
+          {% if version.published_at %}<span class="wb-status wb-published">Published</span>{% else %}<span class="wb-status">Draft</span>{% endif %}
+          {% if version.archived_at %}<span class="wb-status">Version archived</span>{% endif %}
+          {% if version.published_at %}<small>{{ version.active_routes|join:", "|default:"No active assignments" }}</small>{% endif %}
+        </div>
+        <a class="btn btn-sm btn-outline-primary" href="{% url 'employee_requests:workflow-version' version.pk %}" aria-label="{% if version.published_at %}View{% else %}Edit{% endif %} {{ workflow.name }} version {{ version.number }}">{% if version.published_at %}View version{% else %}Edit draft{% endif %}</a>
+      </li>
+      {% empty %}<li>No versions yet.</li>{% endfor %}
+    </ul>
+  </article>
+  {% empty %}<p class="text-body-secondary mb-0">{% if archived %}No workflows are archived.{% else %}No workflows have been created.{% endif %}</p>{% endfor %}
+</section>
+{% if can_manage %}
+<section class="wb-panel" id="create-workflow" aria-labelledby="create-title">
+  <h2 id="create-title">{% if setup_leave %}Set up Default Leave workflow{% else %}Create Workflow{% endif %}</h2>
+  {% if setup_leave %}
+    <p class="wb-help">Create a draft with Default Leave selected, then add its steps and publish it.</p>
+    {% if return_to %}<p><a href="{% url 'employee_requests:workflow-version' return_to %}">Return to the Leave Category draft</a></p>{% endif %}
+  {% endif %}
+  <form method="post">
+    {% csrf_token %}{{ form.non_field_errors }}
+    <div class="wb-field">{{ form.name.as_field_group }}</div>
+    <button class="btn btn-primary mt-3" type="submit">Create Workflow</button>
+  </form>
+</section>
+{% endif %}
+</div>
+{% endblock %}

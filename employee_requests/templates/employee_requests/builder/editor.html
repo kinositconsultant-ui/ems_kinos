@@ -1,0 +1,178 @@
+{% extends "employee_requests/builder/base.html" %}
+{% load static %}
+{% block page_title %}{{ version.workflow.name }} · Workflow Builder{% endblock %}
+{% block builder_breadcrumb %}<li class="breadcrumb-item active">{{ version.workflow.name }}</li>{% endblock %}
+{% block builder %}
+<header class="wb-heading">
+  <div>
+    <a class="wb-back" href="{% url 'employee_requests:workflow-list' %}"><i class="bi bi-arrow-left" aria-hidden="true"></i> All workflows</a>
+    <p class="wb-name-label">Workflow Name</p>
+    <h1>{{ version.workflow.name }}</h1>
+
+    <div class="wb-version-meta"><span>Version {{ version.number }}</span>{% if version.workflow.archived_at %}<span class="wb-status">Workflow archived</span>{% endif %}{% if version.archived_at %}<span class="wb-status">Version archived</span>{% endif %}{% if version.published_at %}<span class="wb-status wb-published">Published</span>{% else %}<span class="wb-status">Draft</span>{% endif %}</div>
+  </div>
+  <div class="wb-builder-actions">
+    {% if not version.workflow.archived_at and not version.archived_at %}
+      {% if version.published_at and can_edit and not name_only %}
+        <form method="post" action="{% url 'employee_requests:workflow-edit' version.workflow_id %}">
+          {% csrf_token %}<input type="hidden" name="source" value="{{ version.pk }}">
+          <button class="btn btn-outline-primary">Edit Workflow</button>
+        </form>
+      {% endif %}
+      {% if not version.published_at and can_manage and not name_only %}<button form="workflow-draft" class="btn btn-outline-primary" name="event" value="save">Save Draft</button>{% endif %}
+      {% if not version.published_at and can_publish and not name_only %}<button form="workflow-draft" class="btn btn-primary" name="event" value="summary">{% if can_manage %}Save &amp; Publish{% else %}Review publication{% endif %}</button>{% endif %}
+    {% endif %}
+  </div>
+</header>
+<p class="wb-help">{% if version.published_at %}Only versions with active assignments route new requests. Existing requests keep their assigned version.{% else %}Drafts are editable and do not route requests. Publishing activates this version for the selected request types or Leave Categories.{% endif %}</p>
+{% if not version.workflow.archived_at and not version.archived_at and can_rename %}
+{% if name_only or not version.published_at %}
+<section class="wb-panel mb-3" aria-label="Workflow name">
+  <input type="hidden" name="name_revision" value="{{ name_revision }}" form="workflow-draft">
+  <div class="wb-field">{{ name_form.name.as_field_group }}</div>
+  <p class="wb-help mt-2">Save Draft keeps a proposed name in the draft. Save &amp; Publish applies it only when you confirm publication. Save Name Only updates the display name now and leaves workflow steps and routing unchanged.</p>
+  <button form="workflow-draft" formnovalidate class="btn btn-sm btn-outline-primary" name="event" value="save_name">Save Name Only</button>
+</section>
+{% endif %}
+{% endif %}
+{% if return_to %}<p><a href="{% url 'employee_requests:workflow-version' return_to %}">Return to the Leave Category draft</a></p>{% endif %}
+{% if errors %}<div class="alert alert-danger" role="alert">{{ errors|join:" " }}</div>{% endif %}
+{% if missing_leave %}
+<div class="alert alert-warning">
+  <p class="mb-2">Publish a Default Leave workflow before publishing this Leave Category override. It handles Leave Categories without their own published workflow.</p>
+  {% if can_manage %}
+    <a href="{% url 'employee_requests:workflow-list' %}?setup=leave&amp;return_to={{ version.pk }}#create-workflow">Set up Default Leave workflow</a>
+  {% else %}
+    <p class="mb-0">Ask an administrator who can manage drafts to set up the Default Leave workflow.</p>
+  {% endif %}
+</div>
+{% endif %}
+<div class="wb-editor">
+<section class="wb-panel wb-step-panel" aria-labelledby="step-title">
+  <h2 id="step-title">Workflow steps</h2>
+  {% if not version.workflow.archived_at and not version.published_at and can_manage and not name_only %}
+  <form method="post" id="workflow-draft">
+    {% csrf_token %}<input type="hidden" name="draft_revision" value="{{ version.revision }}">
+    {{ forms.management_form }}{{ forms.non_form_errors }}
+    <div id="workflow-steps">
+      {% for row in forms %}
+      <fieldset class="wb-step" data-step>
+        <legend>Step {{ forloop.counter }}</legend>
+        {% include "employee_requests/builder/step_controls.html" %}
+        {% include "employee_requests/builder/fields.html" %}
+      </fieldset>
+      {% endfor %}
+    </div>
+    <template id="workflow-step-template">
+      <fieldset class="wb-step" data-step>
+        <legend>Step</legend>
+        {% include "employee_requests/builder/step_controls.html" %}
+        {% include "employee_requests/builder/fields.html" with row=forms.empty_form %}
+      </fieldset>
+    </template>
+    <div class="wb-step-footer">
+      <button type="button" id="workflow-add" class="btn btn-outline-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Add Workflow Step</button>
+
+    </div>
+    <output id="workflow-order-status" class="visually-hidden" aria-live="polite"></output>
+  </form>
+  {% else %}
+    {% if not version.workflow.archived_at and not version.archived_at %}
+      {% if name_only or not version.published_at and can_publish or not version.published_at and can_rename %}
+        <form method="post" id="workflow-draft">{% csrf_token %}<input type="hidden" name="draft_revision" value="{{ version.revision }}"></form>
+      {% endif %}
+    {% endif %}
+    <ol class="wb-readonly-steps">
+    {% for step in version.steps.all %}
+      <li>
+        <strong>{{ step.get_action_display }}</strong>
+        <div class="text-body-secondary">{% if step.reviewer_group_id %}{{ step.reviewer_group }}{% else %}{{ step.get_selector_display }}{% endif %}</div>
+        {% for mapping in step.mappings.all %}<div class="text-body-secondary">{{ mapping.position }}</div>{% endfor %}
+      </li>
+    {% empty %}<li>No steps saved.</li>{% endfor %}
+    </ol>
+  {% endif %}
+</section>
+<div class="wb-side">
+<section class="wb-panel" aria-labelledby="preview-title">
+  <h2 id="preview-title">Routing preview</h2>
+  <p class="wb-help">Check who can act on the saved steps for a sample branch and department.</p>
+  <form method="get">
+    {% if return_to %}<input type="hidden" name="return_to" value="{{ return_to }}">{% endif %}
+    {{ preview.non_field_errors }}
+    <div class="wb-field">{{ preview.office.as_field_group }}</div>
+    <div class="wb-field mt-2">{{ preview.department.as_field_group }}</div>
+    <button class="btn btn-outline-primary mt-3">Preview routing</button>
+  </form>
+  {% if route %}<ol class="wb-preview">{% for step, result in route %}<li><strong>{{ step.get_action_display }}</strong><div>{{ result }}</div></li>{% endfor %}</ol>{% endif %}
+</section>
+{% if not name_only and not version.workflow.archived_at and not version.published_at and can_manage or not name_only and not version.workflow.archived_at and not version.published_at and can_publish %}
+<section class="wb-panel" aria-labelledby="applies-title" id="publication">
+  <h2 id="applies-title">Request applicability</h2>
+  <p class="wb-help">Only the selected assignments change at publication. Unselected assignments keep their current versions or routing status.</p>
+  {% if split_bindings %}
+  <details class="mb-2" open>
+    <summary>Current assignments for this workflow</summary>
+    <ul class="mb-0">{% for label, number in split_bindings %}<li>{{ label }} ? Version {{ number }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+    {{ publication.revision }}{{ publication.revision.errors }}{{ publication.non_field_errors }}{{ publication.bindings.errors }}
+    <fieldset class="wb-choices">
+      <legend>Request types</legend>
+      {% for choice in publication.bindings %}{% if forloop.counter <= 2 %}<div>{{ choice }}</div>{% endif %}{% endfor %}
+    </fieldset>
+    <fieldset class="wb-choices">
+      <legend>Specific Leave Categories</legend>
+      {% for choice in publication.bindings %}{% if forloop.counter > 2 %}<div>{{ choice }}</div>{% endif %}{% endfor %}
+    </fieldset>
+    {% if publication.remove %}
+    <details class="wb-reset" {% if publication.remove.value or publication.remove.errors %}open{% endif %}>
+      <summary>Return categories to the default Leave workflow</summary>
+      {{ publication.remove.errors }}
+      <div class="wb-choices">{% for choice in publication.remove %}<div>{{ choice }}</div>{% endfor %}</div>
+    </details>
+    {% endif %}
+</section>
+{% elif version.published_at %}
+<section class="wb-panel" aria-labelledby="applies-title">
+  <h2 id="applies-title">Active applicability</h2>
+  <ul class="mb-0">{% for label in active_applicability %}<li>{{ label }}</li>{% empty %}<li>No current assignments</li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% if version.publications.exists %}
+<section class="wb-panel">
+  <h2>Publication history</h2>
+  <p>Published as {{ version.historical_name }}.</p>
+  {% for event in version.publications.all %}
+  <p>{{ event.created_at }}{% if event.actor %} · {{ event.actor }}{% endif %}</p>
+  <ul>{% for key, change in event.changes.items %}<li>{{ key }} · {% if change.current %}Assigned this version{% else %}Returned to Leave default{% endif %}</li>{% endfor %}</ul>
+  {% endfor %}
+</section>
+{% endif %}
+</div>
+</div>
+{% if deletion.allowed or deletion.reason or can_archive or can_archive_version or can_restore_version or can_restore_workflow or can_activate %}
+<section class="wb-panel mt-3" aria-labelledby="workflow-retention">
+  <h2 id="workflow-retention">Workflow lifecycle</h2>
+  {% if version.workflow.archived_at and version.published_at %}
+    <p>The parent workflow is archived. Restore it separately before activating this version for new requests.</p>
+  {% elif version.archived_at %}
+    <p>Restore this version before activating it for new requests.</p>
+  {% endif %}
+  {% if deletion.reason %}<p>{{ deletion.reason }}</p>{% endif %}
+  <div class="wb-builder-actions">
+    {% if deletion.allowed %}<a class="btn btn-outline-danger" href="{% url 'employee_requests:workflow-delete' version.pk %}">{{ deletion.label }}</a>{% endif %}
+    {% if can_archive_version %}<a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-archive-version' version.pk %}">Archive Version</a>{% endif %}
+    {% if can_restore_version %}<a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-restore-version' version.pk %}">Restore Version</a>{% endif %}
+    {% if can_restore_workflow %}<a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-restore' version.workflow_id %}">Restore Workflow</a>{% endif %}
+    {% if can_activate %}<a class="btn btn-outline-primary" href="{% url 'employee_requests:workflow-activate-version' version.pk %}">Activate for New Requests</a>{% endif %}
+    {% if can_archive %}<a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-archive' version.pk %}">Archive Workflow</a>{% endif %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}
+{% block extra_js %}
+{{ block.super }}
+{{ roles|json_script:"workflow-roles" }}
+<script src="{% static 'employee_requests/workflow-builder.js' %}" defer></script>
+{% endblock %}

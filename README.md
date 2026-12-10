@@ -76,3 +76,99 @@ The setup above uses the development server and local SQLite database. Productio
 - Unused Departments, Positions, Shifts, Attendance Devices, and Leave Types can be permanently deleted after an object-specific confirmation. Foreign-key references are checked and protected; used organization records, shifts, devices, and leave types must instead be deactivated. Offices are deletable only when no related or audit-history records refer to them. The singleton InstitutionProfile cannot be deleted.
 - Employees and user accounts are deactivated rather than deleted. Pending requests can be cancelled only by their submitter before approval steps exist. Active attendance policies and holidays are deactivated so their historical context remains available.
 - The project has no `UserRoleAssignment` model. Where a view uses `require_office_scoped_admin()`, that helper restricts the operation to superusers.
+
+## Employee Request approval workflows
+
+After applying the employee request migrations, use **Workflow Builder** to create and
+publish a Default Leave workflow, a Business Trip workflow, or both. These defaults are
+independent. A Leave Category override requires a Default Leave workflow. Save Draft
+is available before either default exists. A request type with no workflow configured
+uses its legacy route until explicitly disabled by a routing block.
+
+For an empty configuration, `python manage.py bootstrap_request_workflows` is an optional
+convenience that publishes the current Xefe review, Director approval, and Staff HR
+processing route for both defaults. Existing null-version requests stay on the legacy path.
+
+Active superusers can use **Requests & Approvals > Workflow Builder** to create or clone a
+draft, configure steps and responsible roles, preview routing, and publish to the institution-wide
+Leave default, Leave Category overrides, or Business Trip. Use **Save Draft** to keep step and applicability edits without activation. **Save & Publish**
+validates the current editor values and opens a separate confirmation page. **Publish Workflow**
+activates the selected assignments. The preview branch and department are optional samples. Published versions are frozen through the application.
+Leave Category overrides take precedence over the Leave default. A request keeps the version and
+placement captured at submission. A routing issue does not fall back to another workflow.
+
+In the draft builder, choose a **Required Action** and a **Responsible Role** for each step.
+The selected Django group's workflow access profile supplies the routing scope. A department
+profile uses the requester's department within the submitted branch. An office profile uses
+the submitted branch. The group supplies responsibility and the account's active employee
+placement supplies location. The group reference survives a rename. An individual step
+requires exactly one eligible employee. Eligible accounts for that employee share completion.
+
+Use **Edit Workflow** to open the existing draft or start a draft from a published version.
+A draft starts with the source version's current assignments. Assignments on other versions
+are shown separately and stay in place unless selected for publication. **Save Draft** keeps
+a proposed name in the draft. **Save & Publish** reviews the current values and applies the
+name and selected assignments only on confirmation. **Save Name Only** changes the display
+name immediately without validating or publishing the route. Published versions retain
+their historical name.
+
+**Delete Workflow** removes unused configuration, including published versions that no
+request has used. **Delete Draft** removes only the selected draft from a workflow with
+published versions. A workflow used by a request can be archived. Archive hides it from the
+active list while its existing requests continue on their pinned versions. Deletion removes active assignments and blocks the affected request routes until they are
+configured again. Deleting Default Leave leaves separately configured categories available.
+A deleted category assignment stays blocked even if Default Leave exists. Use the separate
+**Return categories to the default Leave workflow** action to restore that fallback. Archiving also removes the active assignments and blocks their routes until explicitly reconfigured.
+Use **Archive Version** to retire just one published version and block its active routes.
+**Restore Version** clears only that version's archived status. **Restore Workflow** clears
+only the parent workflow's archived status. Restoration never assigns a route.
+
+Use **Activate for New Requests** on an eligible published version to select request types
+and categories, review their current owners, and confirm the new assignments. Activation
+requires publication permission, clears only the selected routes' blocks, and leaves
+previous versions intact. It is available only after restoring the parent and selected
+version if either was archived. Draft versions must be published first.
+
+The impact preview explains which records are affected, and a standalone audit survives
+deletion. Name changes and archive use change workflow definition permission. Deletion uses the
+applicable Django delete permission.
+
+Published position mappings and older configured-group selectors retain their original routing.
+When cloning a published version, save the draft with a responsible role on every step before
+publishing. For the processing step, choose a role whose members also qualify under the existing
+Staff HR processing rules.
+
+Use **Users & Access > Groups & Permissions** to configure each operational group's workflow
+access profile and permissions. Assign group memberships and authoritative employee links in
+the existing user form. Current department and current office profiles are derived from a unique
+active primary placement. Department scope takes precedence where memberships overlap. Read-only
+takes precedence over mutation. An unconfigured group can contribute Django action permissions,
+but the user needs an explicit scope from a configured profile to act on a role-based or mapped step. Existing
+executive prohibitions still apply. These profiles affect Employee Request workflow authorization.
+
+| Capability | Django permission or policy |
+| --- | --- |
+| Edit drafts | `employee_requests.manage_workflow_drafts` |
+| Publish | `employee_requests.publish_workflows` |
+| Reassign | `employee_requests.reassign_workflow_tasks` plus current authorized scope for delegated accounts |
+| Review and Forward on a role-based or mapped step | `view_requestapproval` and `forward_workflow_step` |
+| Approve or Reject on a role-based or mapped step | `view_requestapproval` and `decide_workflow_step` |
+| Staff HR processing | Existing Staff HR role, branch and placement checks, plus `view_employeerequest` and `change_employeerequest` |
+
+All permissions in the table belong to `employee_requests`. The default compatibility selectors
+continue to resolve Xefe and Director through the existing exact-name groups and approval permissions.
+Staff HR processing retains its established role checks. Mapped review and approval steps use
+the configured position, current eligible employee, explicit workflow access profile, and effective
+permissions. Memberships, grants, and active task assignments are checked independently. No new
+workflow permissions are automatically granted to operational groups.
+
+For manual acceptance in a test environment, bootstrap, submit a Leave and a Business Trip,
+and complete their default routes. Publish a category override using a newly configured group, then submit a matching Leave and verify its direct approval and Staff HR processing.
+Revoke the action permission in an open reviewer session and check the inbox and direct action
+endpoint. Reassign a blocked task from its request detail, publish a replacement version, and
+verify the earlier request keeps its route. For row-lock verification, run the configurable workflow
+tests with Django configured for a disposable PostgreSQL test database.
+
+The supported actions are forwarding, approving or rejecting, and existing Staff HR processing.
+Parallel approvals, arbitrary conditions, branch-specific applicability, and new attendance side
+effects require additional backend implementation.

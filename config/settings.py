@@ -20,6 +20,11 @@ def _menu_can_manage_groups(request):
     return can_manage_groups(request.user)
 
 
+def _menu_can_manage_workflows(request):
+    from employee_requests.workflow_views import workspace_allowed
+    return workspace_allowed(request.user)
+
+
 def _menu_can_access_approval_inbox(request):
     from employee_requests.views import can_access_approval_inbox
     return can_access_approval_inbox(getattr(request, "user", None))
@@ -323,6 +328,12 @@ ADMINLTE = {
                     'icon': 'bi bi-circle',
                     'route': 'employee_requests:approval-pending',
                     'can': _menu_can_access_approval_inbox,
+                },
+                {
+                    'text': 'Workflow Builder',
+                    'icon': 'bi bi-diagram-3',
+                    'route': 'employee_requests:workflow-list',
+                    'can': _menu_can_manage_workflows,
                 },
                 {
                     'text': 'All Requests',

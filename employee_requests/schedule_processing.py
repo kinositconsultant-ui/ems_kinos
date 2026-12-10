@@ -252,14 +252,25 @@ def build_schedule_processing_preview(request_record, *, actor_user=None, record
 def apply_schedule_processing(request_record, *, actor_user, office, ip_address=None, fingerprint=""):
     from django.core.exceptions import PermissionDenied
     from django.db import transaction as db_transaction
+    from . import workflows
 
     with db_transaction.atomic():
-        locked = EmployeeRequest.objects.select_for_update().select_related(
-            "employee_assignment__position__office", "employee_assignment__position__department",
-            "employee_assignment__employee",
-        ).get(pk=request_record.pk)
+        locked = workflows.lock_request(request_record.pk)
         if not can_process_request(actor_user, locked) or office.pk != locked.branch_id:
             raise PermissionDenied("You are not authorized to process this request.")
+        workflow_task = None
+        if locked.workflow_version_id:
+            from django.contrib.auth import get_user_model
+
+            actor_user = get_user_model().objects.get(pk=actor_user.pk)
+            if workflows.read_only(actor_user) or not can_process_request(actor_user, locked):
+                raise PermissionDenied("You are not authorized to process this request.")
+            if locked.schedule_processed_at is None:
+                workflow_task = locked.workflow_tasks.select_for_update().filter(
+                    state=workflows.State.ACTIVE, step__action=workflows.Action.PROCESS,
+                ).first()
+                if workflow_task is None or not workflows.can_act(actor_user, workflow_task):
+                    raise PermissionDenied("The processing step is not assigned to this account.")
         before = {"schedule_processed_at": str(locked.schedule_processed_at) if locked.schedule_processed_at else None}
         if locked.schedule_processed_at is not None:
             return locked, "already_processed", []
@@ -344,4 +355,6 @@ def apply_schedule_processing(request_record, *, actor_user, office, ip_address=
             reason=f"Staff HR processed approved {locked.get_request_type_display()} (preview confirmed).",
             ip_address=ip_address,
         )
+        if workflow_task is not None:
+            workflows.complete(workflow_task, actor_user, "processed")
         return locked, "applied", results

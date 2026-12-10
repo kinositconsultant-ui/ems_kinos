@@ -51,3 +51,19 @@ def can_review_as_staff_hr(user, request_record):
         and user.has_perm("employee_requests.view_requestapproval")
         and can_process_request(user, request_record)
     )
+
+def can_cancel_request(user, request_record):
+    if request_record.workflow_version_id:
+        from . import workflows
+
+        if workflows.read_only(user) or not workflows.editable(request_record):
+            return False
+    return (
+        not is_read_only_reviewer(user, request_record)
+        and request_record.status == EmployeeRequest.Status.PENDING
+        and not request_record.approval_steps.all()
+        and (
+            request_record.submitted_by_id == user.pk
+            or (user.is_superuser and user.has_perm("employee_requests.change_employeerequest"))
+        )
+    )

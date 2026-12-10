@@ -1,0 +1,27 @@
+﻿{% extends "employee_requests/builder/base.html" %}
+{% block page_title %}{{ label }} · Workflow Builder{% endblock %}
+{% block builder %}
+<header class="wb-heading">
+  <div><h1>{{ label }}</h1><p>{% if parent %}{{ subject.name }}{% else %}{{ subject.workflow.name }} · Version {{ subject.number }}{% endif %}</p></div>
+</header>
+<section class="wb-panel">
+  {% if error %}<p class="alert alert-danger" role="alert">{{ error }}</p>{% endif %}
+  {% if unavailable %}<p class="alert alert-warning">{{ unavailable }}</p>{% endif %}
+  {% if archiving %}
+    <p>New submissions on the listed routes will be blocked until those routes are configured. The workflow and its other versions stay in place.</p>
+    <h2>Routes affected</h2>
+    <ul>{% for key, label in routes %}<li>{{ label }}</li>{% empty %}<li>No active assignments will change.</li>{% endfor %}</ul>
+  {% elif parent %}
+    <p>This restores the workflow only. Individually archived versions, active assignments, and routing blocks stay as they are.</p>
+  {% else %}
+    <p>This restores this version only. It does not activate routes for new requests or change the parent workflow.</p>
+  {% endif %}
+  <p>Existing requests keep their assigned versions and can continue through approval and Staff HR processing.</p>
+  <form method="post" class="wb-builder-actions">
+    {% csrf_token %}<input type="hidden" name="confirmation" value="{{ confirmation }}">
+    {% if parent %}<a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-list' %}?archived=1">Back to archived workflows</a>
+    {% else %}<a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-version' subject.pk %}">Back to version</a>{% endif %}
+    {% if not unavailable %}<button class="btn btn-primary">{{ label }}</button>{% endif %}
+  </form>
+</section>
+{% endblock %}

@@ -1,0 +1,39 @@
+﻿{% extends "employee_requests/builder/base.html" %}
+{% block page_title %}Activate for New Requests · Workflow Builder{% endblock %}
+{% block builder %}
+<header class="wb-heading">
+  <div><h1>Activate for New Requests</h1><p>{{ version.workflow.name }} · Version {{ version.number }}</p></div>
+</header>
+<section class="wb-panel">
+  {% if error %}<p class="alert alert-danger" role="alert">{{ error }}</p>{% endif %}
+  {% if unavailable %}
+    <p class="alert alert-warning">{{ unavailable }}</p>
+    {% if version.workflow.archived_at and can_restore_workflow %}
+      <a class="btn btn-outline-primary" href="{% url 'employee_requests:workflow-restore' version.workflow_id %}">Restore Workflow</a>
+    {% endif %}
+  {% else %}
+    <p>Only the selected assignments change. Existing requests keep their assigned versions, and previously assigned versions remain published.</p>
+    <form method="post">
+      {% csrf_token %}
+      {% if summary %}
+        <h2>Review assignments</h2>
+        <dl>{% for label, current in summary %}
+          <dt>{{ label }}</dt>
+          <dd>Current: {{ current }}<br>Proposed: {{ version.workflow.name }} (version {{ version.number }})</dd>
+        {% endfor %}</dl>
+        {% for key in selected %}<input type="hidden" name="bindings" value="{{ key }}">{% endfor %}
+        <input type="hidden" name="confirmation" value="{{ confirmation }}">
+        <button class="btn btn-primary" name="event" value="activate">Confirm activation</button>
+        <a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-activate-version' version.pk %}">Change selection</a>
+      {% else %}
+        <fieldset class="wb-choices"><legend>Request applicability</legend>
+          {{ form.bindings.errors }}
+          {% for choice in form.bindings %}<div>{{ choice }}</div>{% endfor %}
+        </fieldset>
+        <button class="btn btn-primary" name="event" value="review">Review assignments</button>
+      {% endif %}
+      <a class="btn btn-outline-secondary" href="{% url 'employee_requests:workflow-version' version.pk %}">Back to version</a>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

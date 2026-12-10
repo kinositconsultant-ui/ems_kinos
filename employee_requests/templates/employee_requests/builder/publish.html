@@ -1,0 +1,32 @@
+{% extends "employee_requests/builder/base.html" %}
+{% block page_title %}Confirm publication · Workflow Builder{% endblock %}
+{% block builder %}
+<header class="wb-heading"><div><h1>Confirm publication</h1><p>{{ version.workflow.name }} · Version {{ version.number }}</p></div></header>
+<div class="wb-editor">
+<section class="wb-panel">
+  <h2>Steps to publish</h2>
+  <ol class="wb-readonly-steps">{% for step in version.steps.all %}
+    <li><strong>{{ step.get_action_display }}</strong><div>{{ step.reviewer_group }}</div></li>
+  {% endfor %}</ol>
+</section>
+<section class="wb-panel">
+  <h2>Publication summary</h2>
+  {% if proposed_name != version.workflow.name %}<p><strong>Workflow name after publishing:</strong> {{ proposed_name }}</p>{% endif %}
+  <div class="wb-summary">
+    <ul>{% for label, previous, future in summary %}
+      <li><strong>{{ label }}</strong><div>Current: {{ previous }}</div><div>After publishing: {{ future }}</div></li>
+    {% endfor %}</ul>
+    <p class="mb-0">Existing requests keep their assigned version.</p>
+  </div>
+  <form method="post" class="wb-builder-actions mt-3">
+    {% csrf_token %}
+    <input type="hidden" name="revision" value="{{ revision }}">
+    <input type="hidden" name="confirmation" value="{{ confirmation }}">
+    {% for key in selected_keys %}<input type="hidden" name="bindings" value="{{ key }}">{% endfor %}
+    {% for key in removed_keys %}<input type="hidden" name="remove" value="{{ key }}">{% endfor %}
+    <a class="btn btn-outline-secondary" href="{{ back_to_draft }}">Back to draft</a>
+    <button class="btn btn-primary" name="event" value="publish">Publish Workflow</button>
+  </form>
+</section>
+</div>
+{% endblock %}

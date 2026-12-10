@@ -1,0 +1,9 @@
+﻿{% for hidden in row.hidden_fields %}{{ hidden }}{% endfor %}
+{{ row.non_field_errors }}
+<div class="wb-fields">
+  <div class="wb-field">{{ row.action.as_field_group }}</div>
+  <div class="wb-field">{{ row.reviewer_group.as_field_group }}</div>
+</div>
+<p class="wb-role-scope" aria-live="polite" data-role-scope>Select a responsible role to see its routing scope.</p>
+{% if group_settings_url %}<a href="{{ group_settings_url }}" data-role-settings>Configure group access profile</a>{% endif %}
+<div data-fallback-order>{{ row.ORDER.as_field_group }} {{ row.DELETE.as_field_group }}</div>

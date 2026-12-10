@@ -123,6 +123,10 @@ class EmployeeRequest(models.Model):
         null=True,
         blank=True,
     )
+    workflow_version = models.ForeignKey("WorkflowVersion", null=True, blank=True, on_delete=models.PROTECT)
+    workflow_category = models.CharField(max_length=40, blank=True)
+    workflow_position = models.ForeignKey("organization.Position", null=True, blank=True, on_delete=models.PROTECT)
+    workflow_department = models.ForeignKey("organization.Department", null=True, blank=True, on_delete=models.PROTECT)
     workflow_stage = models.CharField(max_length=30, default="xefe_review")
     xefe_review_note = models.TextField(blank=True)
     forwarded_at = models.DateTimeField(null=True, blank=True)
@@ -471,3 +475,207 @@ class ContractExpiryAlert(models.Model):
             f"{self.get_alert_type_display()} — {self.employee.employee_id} — "
             f"{self.contract_end_date} — {self.recipient_user}"
         )
+
+class WorkflowAccessProfile(models.Model):
+    class Scope(models.TextChoices):
+        DEPARTMENT = "department", "Current department"
+        OFFICE = "office", "Current office"
+        READ_ONLY = "read_only", "Read only"
+
+    group = models.OneToOneField("auth.Group", on_delete=models.CASCADE, related_name="workflow_access_profile")
+    scope = models.CharField(max_length=16, choices=Scope.choices)
+
+
+class WorkflowDefinition(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    name_revision = models.PositiveIntegerField(default=0)
+    archived_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        permissions = [
+            ("manage_workflow_drafts", "Can manage workflow drafts"),
+            ("publish_workflows", "Can publish workflows"),
+            ("reassign_workflow_tasks", "Can reassign scoped workflow tasks"),
+            ("forward_workflow_step", "Can forward workflow steps"),
+            ("decide_workflow_step", "Can approve or reject workflow steps"),
+        ]
+
+
+def assert_draft(version_id):
+    if WorkflowVersion.objects.filter(pk=version_id, published_at__isnull=False).exists():
+        raise ValidationError("Published workflow versions are immutable.")
+
+
+class WorkflowVersion(models.Model):
+    workflow = models.ForeignKey(WorkflowDefinition, on_delete=models.PROTECT, related_name="versions")
+    number = models.PositiveIntegerField()
+    revision = models.PositiveIntegerField(default=0)
+    draft_applicability = models.JSONField(default=dict, blank=True)
+    proposed_name = models.CharField(max_length=120, blank=True, default="")
+    published_at = models.DateTimeField(null=True, blank=True)
+    published_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT)
+    name_at_publication = models.CharField(max_length=120, blank=True, default="")
+    first_used_at = models.DateTimeField(null=True, blank=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["workflow", "number"], name="unique_workflow_version")]
+
+    @property
+    def historical_name(self):
+        return self.name_at_publication or self.workflow.name
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            assert_draft(self.pk)
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        assert_draft(self.pk)
+        return super().delete(*args, **kwargs)
+
+
+class WorkflowStep(models.Model):
+    class Action(models.TextChoices):
+        FORWARD = "forward", "Review and Forward"
+        APPROVE = "approve", "Approve or Reject"
+        PROCESS = "process", "Process the approved request"
+
+    class Selector(models.TextChoices):
+        DEPARTMENT = "department", "Department position mapping"
+        OFFICE = "office", "Office position mapping"
+        LEGACY_DEPARTMENT = "legacy_department", "Default department reviewer"
+        LEGACY_DIRECTOR = "legacy_director", "Default branch approver"
+        STAFF_HR = "staff_hr", "Eligible branch Staff HR"
+        GROUP = "group", "Configured group"
+        ROLE = "role", "Responsible role"
+
+    class GroupScope(models.TextChoices):
+        DEPARTMENT = "department", "Requester's department in the submitted branch"
+        BRANCH = "branch", "Requester's submitted branch"
+
+    version = models.ForeignKey(WorkflowVersion, on_delete=models.PROTECT, related_name="steps")
+    order = models.PositiveIntegerField()
+    action = models.CharField(max_length=12, choices=Action.choices)
+    selector = models.CharField(max_length=24, choices=Selector.choices)
+    reviewer_group = models.ForeignKey("auth.Group", on_delete=models.PROTECT, null=True, blank=True)
+    group_scope = models.CharField(max_length=12, choices=GroupScope.choices, blank=True, default="")
+
+    class Meta:
+        ordering = ["order"]
+        constraints = [
+            models.UniqueConstraint(fields=["version", "order"], name="unique_workflow_step_order"),
+            models.CheckConstraint(
+                condition=(
+                    Q(selector="group", reviewer_group__isnull=False, group_scope__in=["department", "branch"])
+                    & ~Q(action="process")
+                ) | Q(selector="role", reviewer_group__isnull=False, group_scope="") | (
+                    ~Q(selector__in=["group", "role"]) & Q(reviewer_group__isnull=True, group_scope="")
+                ),
+                name="workflow_step_group_selector_fields",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        assert_draft(self.version_id)
+        if self.pk:
+            assert_draft(WorkflowStep.objects.values_list("version_id", flat=True).get(pk=self.pk))
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        assert_draft(self.version_id)
+        return super().delete(*args, **kwargs)
+
+
+class WorkflowPositionMapping(models.Model):
+    step = models.ForeignKey(WorkflowStep, on_delete=models.CASCADE, related_name="mappings")
+    position = models.ForeignKey("organization.Position", on_delete=models.PROTECT)
+    scope_key = models.CharField(max_length=80)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["step", "scope_key"], name="unique_workflow_position_scope")]
+
+    def save(self, *args, **kwargs):
+        assert_draft(self.step.version_id)
+        if self.pk:
+            assert_draft(WorkflowPositionMapping.objects.values_list("step__version_id", flat=True).get(pk=self.pk))
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        assert_draft(self.step.version_id)
+        return super().delete(*args, **kwargs)
+
+
+class WorkflowBinding(models.Model):
+    key = models.CharField(max_length=64, primary_key=True)
+    version = models.ForeignKey(WorkflowVersion, on_delete=models.PROTECT)
+
+
+class WorkflowRoutingBlock(models.Model):
+    """Keep deliberately removed routes unconfigured independently of their deleted workflow."""
+
+    key = models.CharField(max_length=64, primary_key=True)
+
+
+class AppendOnlyWorkflowRecord(models.Model):
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError("Workflow history cannot be edited.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Workflow history cannot be deleted.")
+
+
+class WorkflowPublication(AppendOnlyWorkflowRecord):
+    version = models.ForeignKey(WorkflowVersion, on_delete=models.PROTECT, related_name="publications")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT)
+    changes = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class WorkflowTask(models.Model):
+    class State(models.TextChoices):
+        WAITING = "waiting", "Waiting"
+        ACTIVE = "active", "Active"
+        BLOCKED = "blocked", "Routing blocked"
+        COMPLETED = "completed", "Completed"
+        CLOSED = "closed", "Closed"
+
+    request = models.ForeignKey(EmployeeRequest, on_delete=models.PROTECT, related_name="workflow_tasks")
+    step = models.ForeignKey(WorkflowStep, on_delete=models.PROTECT)
+    state = models.CharField(max_length=12, choices=State.choices, default=State.WAITING)
+    issue = models.CharField(max_length=255, blank=True)
+    reviewer = models.ForeignKey("employees.Employee", on_delete=models.PROTECT, null=True)
+    completed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True)
+
+    class Meta:
+        ordering = ["step__order"]
+        constraints = [
+            models.UniqueConstraint(fields=["request", "step"], name="unique_request_workflow_step"),
+            models.UniqueConstraint(
+                fields=["request"], condition=Q(state__in=["active", "blocked"]),
+                name="one_current_request_workflow_step",
+            ),
+        ]
+
+
+class WorkflowTaskAccount(models.Model):
+    task = models.ForeignKey(WorkflowTask, on_delete=models.PROTECT, related_name="accounts")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["task", "user"], name="unique_workflow_task_account")]
+
+
+class WorkflowEvent(AppendOnlyWorkflowRecord):
+    task = models.ForeignKey(WorkflowTask, on_delete=models.PROTECT, related_name="events")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True)
+    kind = models.CharField(max_length=20)
+    note = models.TextField(blank=True)
+    details = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)

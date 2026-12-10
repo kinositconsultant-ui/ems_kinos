@@ -8,7 +8,10 @@ from attendance.models import (
     AttendanceEvent, AttendancePersistenceFailure, AttendanceRecord, EmployeeSchedule,
     FaceTemplate, FaceVerificationLog, Shift,
 )
-from employee_requests.models import ContractExpiryAlert, EmployeeRequest, Notification, RequestApproval
+from employee_requests.models import (
+    ContractExpiryAlert, EmployeeRequest, Notification, RequestApproval,
+    WorkflowEvent, WorkflowTask, WorkflowTaskAccount,
+)
 
 from ..models import Employee, EmployeeAssignment, EmployeeCertification, UserEmployeeLink
 from .deletion_files import plan_files
@@ -18,6 +21,9 @@ SHIFT_TARGETS = Shift.target_assignments.through
 
 # Children precede the protected rows they reference.
 DELETE_ORDER = {
+    WorkflowEvent: "Owned request workflow history",
+    WorkflowTaskAccount: "Owned request workflow account assignments",
+    WorkflowTask: "Owned request workflow tasks",
     RequestApproval: "Request approvals",
     ContractExpiryAlert: "Contract-expiry alerts",
     Notification: "Request and contract-expiry notifications",
@@ -37,6 +43,7 @@ DELETE_ORDER = {
 
 # Surviving rows can lose these nullable contextual links, with their history intact.
 DETACH = {
+    (WorkflowTask, "reviewer"): "Reviewer profile links on retained requests",
     (EmployeeRequest, "attendance_record"): "Other requests linked to deleted attendance records",
     (AttendanceEvent, "verification_log"): "Other attendance events linked to deleted verification logs",
     (FaceVerificationLog, "schedule"): "Other verification logs linked to deleted schedules",
@@ -88,6 +95,9 @@ def deletion_preview(employee, actor, *, lock=False):
     ))
     requests = select(EmployeeRequest, models.Q(employee_assignment_id__in=assignments), "attachment")
     select(RequestApproval, models.Q(request_id__in=requests))
+    tasks = select(WorkflowTask, models.Q(request_id__in=requests))
+    select(WorkflowTaskAccount, models.Q(task_id__in=tasks))
+    select(WorkflowEvent, models.Q(task_id__in=tasks))
     alerts = select(ContractExpiryAlert, by_employee, "notification_id")
     alert_notifications = [notification for _, notification in records[ContractExpiryAlert] if notification]
     other_alert_notifications = ContractExpiryAlert.objects.exclude(pk__in=alerts).exclude(

@@ -12,6 +12,8 @@ from core.permissions import (
 )
 from employees.models import Employee, UserEmployeeLink, get_linked_employee
 
+from employee_requests.models import WorkflowAccessProfile
+
 User = get_user_model()
 
 
@@ -37,6 +39,12 @@ class GroupForm(forms.ModelForm):
     confirm_role_rename = forms.BooleanField(required=False, widget=forms.CheckboxInput(
         attrs={"class": "form-check-input"},
     ))
+    workflow_scope = forms.ChoiceField(
+        label="Approval workflow access profile",
+        choices=[("", "Unconfigured"), *WorkflowAccessProfile.Scope.choices],
+        required=False,
+        help_text="Applies to configured approval tasks within the account?s current placement.",
+    )
     revision = forms.CharField(required=False, widget=forms.HiddenInput)
 
     class Meta:
@@ -48,9 +56,10 @@ class GroupForm(forms.ModelForm):
         self.current_permissions = {permission.pk: permission for permission in current_permissions}
         instance = kwargs.get("instance")
         self.original_name = instance.name if instance else ""
-        initial = {}
+        self.original_scope = getattr(getattr(instance, "workflow_access_profile", None), "scope", "")
+        initial = {"workflow_scope": self.original_scope}
         if instance:
-            self.snapshot = [instance.pk, instance.name, sorted(self.current_permissions)]
+            self.snapshot = [instance.pk, instance.name, sorted(self.current_permissions), self.original_scope]
             initial["revision"] = signing.dumps(self.snapshot, salt=self.revision_salt)
             initial["empty_permissions"] = not self.current_permissions
         super().__init__(*args, initial=initial, **kwargs)
@@ -72,6 +81,8 @@ class GroupForm(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
+        if "workflow_scope" not in self.data:
+            cleaned["workflow_scope"] = self.original_scope
         permissions = cleaned.get("permissions")
         empty = self.data.get("empty_permissions")
         if permissions is not None and (

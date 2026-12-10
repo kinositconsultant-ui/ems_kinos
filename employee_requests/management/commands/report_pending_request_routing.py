@@ -6,10 +6,11 @@ from employee_requests.models import EmployeeRequest, RequestApproval
 
 
 class Command(BaseCommand):
-    help = "Read-only inventory of existing pending requests that may need a routing decision."
+    help = "Read-only inventory of legacy pending requests that may need a routing decision."
 
     def handle(self, *args, **options):
         pending = EmployeeRequest.objects.filter(
+            workflow_version__isnull=True,
             status__in=(EmployeeRequest.Status.PENDING, EmployeeRequest.Status.UNDER_REVIEW),
         ).only("request_type", "workflow_stage").prefetch_related("approval_steps")
         categories = Counter()

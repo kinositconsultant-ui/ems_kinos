@@ -1,0 +1,16 @@
+{% extends "adminlte/page.html" %}
+{% block page_title %}Workflow task{% endblock %}
+{% block content %}
+<section class="card"><div class="card-header"><h1 class="h4 mb-0">{{ task.request.request_number }}</h1></div><div class="card-body">
+  <p>{{ task.request.employee }} · {{ task.request.get_request_type_display }} · {{ task.step.get_action_display }}</p>
+  <p>{{ task.request.start_date }} to {{ task.request.end_date }}</p>
+  {% if task.request.leave_type %}<p>{{ task.request.leave_type }}</p>{% endif %}
+  {% if task.request.travel_destination %}<p>{{ task.request.travel_destination }}</p>{% endif %}
+  <p>{{ task.request.reason }}</p>
+  <h2 class="h5">Approval path</h2>
+  <ol>{% for item in timeline %}
+    <li>{{ item.step.get_action_display }} ? {{ item.get_state_display }}{% if item.pk == task.pk %} (your task){% endif %}</li>
+  {% endfor %}</ol>
+  {% include "employee_requests/_workflow_action.html" %}
+</div></section>
+{% endblock %}

@@ -46,10 +46,13 @@ class EmployeeRequestAdmin(admin.ModelAdmin):
         if staff_office:
             direct_scope |= Q(branch=staff_office)
         return queryset.filter(
-            ~Q(request_type__in=EmployeeRequest.DIRECT_HR_TYPES) | direct_scope
+            ~Q(request_type__in=EmployeeRequest.DIRECT_HR_TYPES) | direct_scope,
+            workflow_version__isnull=True,
         )
 
     def has_change_permission(self, request, obj=None):
+        if obj and obj.workflow_version_id:
+            return False
         if obj and obj.request_type in EmployeeRequest.DIRECT_HR_TYPES and not request.user.is_superuser:
             return False
         return super().has_change_permission(request, obj)
@@ -58,7 +61,8 @@ class EmployeeRequestAdmin(admin.ModelAdmin):
         return False
 
     def get_readonly_fields(self, request, obj=None):
-        return (*super().get_readonly_fields(request, obj), "request_type")
+        return (*super().get_readonly_fields(request, obj), "request_type", "workflow_version",
+                "workflow_category", "workflow_department", "workflow_position")
 
     def has_delete_permission(self, request, obj=None):
         return False
@@ -72,16 +76,17 @@ class RequestApprovalAdmin(admin.ModelAdmin):
     readonly_fields = ("assigned_at",)
 
     def get_queryset(self, request):
-        queryset = super().get_queryset(request)
+        queryset = super().get_queryset(request).filter(request__workflow_version__isnull=True)
         if not request.user.is_superuser:
             queryset = queryset.exclude(request__request_type__in=EmployeeRequest.DIRECT_HR_TYPES)
         return queryset
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
-        if db_field.name == "request" and not request.user.is_superuser:
-            kwargs["queryset"] = EmployeeRequest.objects.exclude(
-                request_type__in=EmployeeRequest.DIRECT_HR_TYPES,
-            )
+        if db_field.name == "request":
+            queryset = EmployeeRequest.objects.filter(workflow_version__isnull=True)
+            if not request.user.is_superuser:
+                queryset = queryset.exclude(request_type__in=EmployeeRequest.DIRECT_HR_TYPES)
+            kwargs["queryset"] = queryset
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def has_delete_permission(self, request, obj=None):

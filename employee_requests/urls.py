@@ -1,10 +1,28 @@
 from django.urls import path
+from django.views.generic import RedirectView
 
-from . import views
+from . import views, workflow_views
 
 app_name = "employee_requests"
 
 urlpatterns = [
+    path("workflow-builder/", workflow_views.workflow_list, name="workflow-list"),
+    path("workflow-builder/workflows/<int:pk>/edit/", workflow_views.workflow_edit, name="workflow-edit"),
+    path("workflow-builder/versions/<int:pk>/archive/", workflow_views.workflow_delete, {"archive": True}, name="workflow-archive"),
+    path("workflow-builder/versions/<int:pk>/archive-version/", workflow_views.workflow_version_transition, {"operation": "archive_version"}, name="workflow-archive-version"),
+    path("workflow-builder/versions/<int:pk>/restore/", workflow_views.workflow_version_transition, {"operation": "restore_version"}, name="workflow-restore-version"),
+    path("workflow-builder/workflows/<int:pk>/restore/", workflow_views.workflow_version_transition, {"operation": "restore_workflow"}, name="workflow-restore"),
+    path("workflow-builder/versions/<int:pk>/activate/", workflow_views.workflow_activate_version, name="workflow-activate-version"),
+    path("workflow-builder/versions/<int:pk>/delete/", workflow_views.workflow_delete, name="workflow-delete"),
+    path("workflow-builder/versions/<int:pk>/", workflow_views.workflow_version, name="workflow-version"),
+    path("workflows/", RedirectView.as_view(pattern_name="employee_requests:workflow-list")),
+    path("workflows/versions/<int:pk>/", RedirectView.as_view(
+        pattern_name="employee_requests:workflow-version", query_string=True,
+    )),
+    path("workflows/tasks/", workflow_views.workflow_inbox, name="workflow-inbox"),
+    path("workflows/tasks/<int:pk>/", workflow_views.workflow_task_detail, name="workflow-task-detail"),
+    path("workflows/tasks/<int:pk>/reassign/", workflow_views.workflow_reassign, name="workflow-reassign"),
+    path("workflows/tasks/<int:pk>/<str:outcome>/", workflow_views.workflow_action, name="workflow-action"),
     path("requests/mine/", views.MyRequestListView.as_view(), name="request-mine"),
     path("requests/my/", views.MyRequestListView.as_view(), name="request-my"),
     path("requests/pending/", views.PendingRequestListView.as_view(), name="request-pending"),

@@ -1,0 +1,55 @@
+﻿.wb-shell { --wb-line: #dbe3ee; --wb-muted: #51627a; --wb-ink: #172840; max-width: 1240px; margin: 0 auto; color: var(--wb-ink); padding: .5rem 0 2rem; }
+.wb-shell h1 { font-size: clamp(1.65rem, 4vw, 2.25rem); font-weight: 700; margin: 0 0 .35rem; }
+.wb-shell h2 { font-size: 1.15rem; font-weight: 700; margin: 0 0 .9rem; }
+.wb-shell h3 { font-size: 1rem; font-weight: 650; margin: 0 0 .55rem; }
+.wb-heading { display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin-bottom: 1.35rem; }
+.wb-heading p { color: var(--wb-muted); margin: 0; }
+.wb-back { display: inline-block; margin-bottom: .6rem; }
+.wb-name-label { font-size: .83rem; font-weight: 650; }
+.wb-version-meta { display: flex; align-items: center; gap: .6rem; color: var(--wb-muted); font-size: .87rem; }
+.wb-status { display: inline-block; border-radius: .4rem; background: #fff2dc; color: #75510c; padding: .18rem .55rem; font-size: .77rem; font-weight: 650; }
+.wb-published { background: #e4f5ea; color: #1b643a; }
+.wb-index, .wb-editor { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start; gap: 1.1rem; }
+.wb-side { display: grid; gap: 1.1rem; min-width: 0; }
+.wb-panel { background: #fff; border: 1px solid var(--wb-line); border-radius: .9rem; padding: clamp(1rem, 2vw, 1.4rem); box-shadow: 0 2px 8px #17284007; min-width: 0; }
+.wb-workflow + .wb-workflow { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--wb-line); }
+.wb-versions { list-style: none; margin: 0; padding: 0; }
+.wb-versions li { display: flex; align-items: center; justify-content: space-between; gap: .65rem; padding: .5rem 0; }
+.wb-versions small { display: block; color: var(--wb-muted); margin-top: .25rem; }
+.wb-step { position: relative; border: 1px solid var(--wb-line); background: #f8faff; border-radius: .65rem; padding: .95rem; margin-bottom: .8rem; min-width: 0; }
+.wb-step legend { float: none; width: auto; background: #e1edff; border-radius: .35rem; color: #17468a; padding: .25rem .65rem; margin: 0 0 .75rem; font-size: .85rem; font-weight: 700; }
+.wb-controls { position: absolute; top: .45rem; right: .65rem; display: flex; gap: .25rem; }
+.wb-icon { color: #304866; min-height: 38px; min-width: 38px; padding: .25rem; }
+.wb-icon:hover, .wb-icon:focus-visible { background: #eaf0f8; color: #17468a; }
+.wb-delete { color: #a12b38; }
+.wb-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.wb-field label { display: block; font-size: .88rem; font-weight: 650; margin-bottom: .3rem; }
+.wb-field select { width: 100%; min-height: 2.45rem; border: 1px solid #aebed2; border-radius: .4rem; padding: .35rem .55rem; background-color: #fff; color: var(--wb-ink); }
+.wb-role-scope, .wb-help { color: var(--wb-muted); font-size: .88rem; margin: .65rem 0 0; }
+.wb-help { margin: 0 0 .8rem; }
+.wb-step-footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .6rem; }
+.wb-readonly-steps li, .wb-preview li { padding: .35rem 0; }
+.wb-preview { margin: .85rem 0 0; }
+.wb-choices { padding: .65rem 0; border-top: 1px solid var(--wb-line); }
+.wb-choices legend { float: none; width: auto; font-size: .88rem; font-weight: 700; margin: 0 0 .3rem; padding-right: .4rem; }
+.wb-choices label { display: flex; gap: .5rem; align-items: baseline; padding: .2rem 0; }
+.wb-reset { margin-top: .5rem; color: #23456f; }
+.wb-summary { background: #ebf3ff; border-radius: .5rem; margin-top: .75rem; padding: .85rem; overflow-wrap: anywhere; }
+.wb-summary ul { padding-left: 1.15rem; }
+.wb-summary li + li { margin-top: .55rem; }
+.wb-shell .errorlist { color: #a12b38; font-size: .88rem; margin: .25rem 0; }
+@media (max-width: 860px) {
+    .wb-index, .wb-editor { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+    .wb-heading { align-items: start; flex-direction: column; }
+    .wb-fields { grid-template-columns: minmax(0, 1fr); }
+    .wb-index #create-workflow { grid-row: 1; }
+    .wb-icon { min-height: 44px; min-width: 44px; }
+}
+
+.wb-builder-actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+@media (max-width: 480px) {
+    .wb-heading .wb-builder-actions { width: 100%; }
+    .wb-heading .wb-builder-actions > .btn { flex: 1 1 auto; }
+}

@@ -298,6 +298,9 @@ class GroupFormView(GroupPermissionMixin, View):
         form = None
         try:
             with transaction.atomic():
+                from employee_requests.workflow_lock import lock_workflow_writes
+
+                lock_workflow_writes()
                 form = self.get_form(pk, request.POST, lock=True)
                 if form.is_valid():
                     group, changed = self.save_group(request, form, creating=pk is None)
@@ -320,20 +323,33 @@ class GroupFormView(GroupPermissionMixin, View):
         return redirect("group-detail", pk=group.pk)
 
     def save_group(self, request, form, *, creating):
+        from employee_requests.models import WorkflowAccessProfile
+
+        scope = form.cleaned_data["workflow_scope"]
         before = form.current_permissions
         after = {permission.pk: permission for permission in form.cleaned_data["permissions"]}
-        if not creating and before.keys() == after.keys() and form.original_name == form.instance.name:
+        if (
+            not creating and before.keys() == after.keys()
+            and form.original_name == form.instance.name and scope == form.original_scope
+        ):
             return form.instance, False
 
         group = form.save()
+        if scope:
+            WorkflowAccessProfile.objects.update_or_create(group=group, defaults={"scope": scope})
+        else:
+            WorkflowAccessProfile.objects.filter(group=group).delete()
+        previous_scope = {"workflow_scope": form.original_scope} if scope != form.original_scope else {}
+        updated_scope = {"workflow_scope": scope} if scope != form.original_scope else {}
         log_action(
             actor_user=request.user,
             action=AuditLog.Action.CREATE if creating else AuditLog.Action.UPDATE,
             entity_type="Group",
             object_id=group.pk,
-            before_data={} if creating else {"name": form.original_name},
+            before_data={} if creating else {"name": form.original_name, **previous_scope},
             after_data={
                 "name": group.name,
+                **updated_scope,
                 "added_permissions": self.permission_identifiers(after, after.keys() - before.keys()),
                 "removed_permissions": self.permission_identifiers(before, before.keys() - after.keys()),
             },
