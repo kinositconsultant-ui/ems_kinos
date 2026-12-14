@@ -7,7 +7,7 @@ Usage:
 Safe to run repeatedly: each (employee, contract end date, recipient, alert type)
 is delivered at most once, enforced by a database unique constraint.
 """
-from datetime import date, timedelta
+from datetime import date
 
 from django.core.management.base import BaseCommand, CommandError
 
@@ -56,3 +56,5 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(f"No eligible recipient: {employee_id}"))
         for error in result.errors:
             self.stderr.write(self.style.ERROR(error))
+        if result.error_count:
+            raise CommandError(f"Contract expiry processing failed for {result.error_count} employee(s). See the preceding errors.")

@@ -55,6 +55,7 @@
                         </div>
                         <div class="d-flex gap-2 flex-wrap mt-3">
                             <button id="start-camera-btn" type="button" class="btn btn-primary" {% if not engine_status.available or not encryption_configured %}disabled{% endif %}>Start Camera</button>
+                            <button id="final-checkout-btn" type="button" class="btn btn-outline-danger" disabled>Final Check Out</button>
                             <button id="capture-verify-btn" type="button" class="btn btn-success" disabled>Capture &amp; Verify Attendance</button>
                             <button id="stop-camera-btn" type="button" class="btn btn-outline-secondary" disabled>Stop Camera</button>
                         </div>
@@ -107,6 +108,7 @@
             const placeholder = document.getElementById('camera-placeholder');
             const startButton = document.getElementById('start-camera-btn');
             const captureButton = document.getElementById('capture-verify-btn');
+            const finalCheckoutButton = document.getElementById('final-checkout-btn');
             const stopButton = document.getElementById('stop-camera-btn');
             const loading = document.getElementById('loading-indicator');
             const cameraMessage = document.getElementById('camera-message');
@@ -132,7 +134,7 @@
                 video.style.display = 'none';
                 placeholder.style.display = 'block';
                 startButton.disabled = false;
-                captureButton.disabled = true;
+                captureButton.disabled = finalCheckoutButton.disabled = true;
                 stopButton.disabled = true;
             }
 
@@ -195,7 +197,7 @@
                     placeholder.style.display = 'none';
                     video.style.display = 'block';
                     await video.play();
-                    captureButton.disabled = false;
+                    captureButton.disabled = finalCheckoutButton.disabled = false;
                     stopButton.disabled = false;
                     setMessage(cameraMessage, 'Camera ready. Capture one face to verify attendance.', 'success');
                 } catch (error) {
@@ -233,7 +235,9 @@
                 }
             }
 
-            captureButton.addEventListener('click', async () => {
+            let captureInProgress = false;
+            async function captureAttendance(checkout = false) {
+                if (captureInProgress) return;
                 if (!stream || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
                     !video.videoWidth || !video.videoHeight) {
                     setMessage(cameraMessage, 'Start the camera before capturing.', 'error');
@@ -250,8 +254,9 @@
                 context.drawImage(video, 0, 0, canvas.width, canvas.height);
                 loading.classList.remove('d-none');
                 loading.classList.add('d-flex');
-                captureButton.disabled = true;
+                captureButton.disabled = finalCheckoutButton.disabled = true;
                 resultDetails.classList.add('d-none');
+                captureInProgress = true;
                 try {
                     setMessage(cameraMessage, 'Requesting your current GPS location…', 'info');
                     const position = await captureLocation();
@@ -269,6 +274,7 @@
                     const form = document.getElementById('csrf-form');
                     const csrfToken = form.querySelector('[name=csrfmiddlewaretoken]').value;
                     const payload = new FormData();
+                    if (checkout) payload.append('attendance_action', 'check_out');
                     payload.append('image', blob, 'camera-capture.jpg');
                     payload.append('latitude', String(position.coords.latitude));
                     payload.append('longitude', String(position.coords.longitude));
@@ -331,9 +337,17 @@
                     resultMessage.className = 'text-danger mb-0';
                     setMessage(cameraMessage, resultMessage.textContent, 'error');
                 } finally {
+                    captureInProgress = false;
                     loading.classList.add('d-none');
                     loading.classList.remove('d-flex');
-                    captureButton.disabled = !stream;
+                    captureButton.disabled = finalCheckoutButton.disabled = !stream;
+                }
+            }
+
+            captureButton.addEventListener('click', () => captureAttendance());
+            finalCheckoutButton.addEventListener('click', () => {
+                if (window.confirm('Final Check Out ends this session. Any unrecorded Break Out or Break In will remain missing.')) {
+                    captureAttendance(true);
                 }
             });
 

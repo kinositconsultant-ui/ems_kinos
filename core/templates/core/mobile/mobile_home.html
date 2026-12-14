@@ -48,7 +48,7 @@
         <div class="m-metric">
             <span class="m-metric-label">{% trans "Today" %}</span>
             <span class="m-metric-value">
-                {% if today_record %}{{ today_record.attendance_status_label }}{% else %}{% trans "Not recorded" %}{% endif %}
+                {% if today_record %}{{ today_record.completeness_label }}{% if today_record.missing_event_details %} ? {{ today_record.missing_event_details }}{% endif %}{% else %}{% trans "Not recorded" %}{% endif %}
             </span>
         </div>
         <div class="m-metric">

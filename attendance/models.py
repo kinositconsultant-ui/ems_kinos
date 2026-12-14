@@ -1,6 +1,6 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, router, transaction
 from django.db.models import Q
 from django.utils import timezone
 import uuid
@@ -8,6 +8,8 @@ import uuid
 from .services.scheduling import (
     DEFAULT_WORKING_DAYS,
     REQUIRED_EVENT_COUNT,
+    SCHEDULE_TIMING_FIELDS,
+    SHIFT_TIMING_FIELDS,
     ShiftTimingError,
     build_schedule_snapshot,
     compute_shift_metrics,
@@ -16,6 +18,7 @@ from .services.scheduling import (
     format_minutes,
     format_working_days,
     overlapping_schedules,
+    saved_interval_minutes,
 )
 
 
@@ -23,7 +26,20 @@ def default_working_days():
     return list(DEFAULT_WORKING_DAYS)
 
 
+SHIFT_SYNC_FIELDS = frozenset((*SHIFT_TIMING_FIELDS, "is_active", "office_id", "office",
+                              "recurring_schedule_enabled", "recurrence_start_date", "recurrence_end_date",
+                              "working_days", "target_assignment_mode"))
+
+
+class ShiftQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        if SHIFT_SYNC_FIELDS.intersection(kwargs) and self.filter(schedules__isnull=False).exists():
+            raise ValidationError("Use the Shift edit workflow to change a Shift with saved schedules.")
+        return super().update(**kwargs)
+
+
 class Shift(models.Model):
+    objects = ShiftQuerySet.as_manager()
     """Reusable work-pattern template (times of day only, no dates).
 
     Break duration and "crosses midnight" are derived from the times; they are never
@@ -52,6 +68,7 @@ class Shift(models.Model):
         default=60, help_text="How many minutes before the start time an employee may already Check In."
     )
     is_active = models.BooleanField(default=True, help_text="Inactive shifts cannot be used for new schedules.")
+    deactivated_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     # General Schedule (Recurring Work Schedule) fields:
     recurring_schedule_enabled = models.BooleanField(
@@ -100,6 +117,8 @@ class Shift(models.Model):
 
     def clean(self):
         super().clean()
+        if self.pk and self.attendance_policies.exclude(office__isnull=True).exclude(office_id=self.office_id).exists():
+            raise ValidationError({"office": "This shift has attendance policies scoped to its current office."})
         if self.start_time is not None and self.end_time is not None:
             try:
                 self.metrics()
@@ -134,12 +153,26 @@ class Shift(models.Model):
                 raise ValidationError(rec_errors)
 
     def save(self, *args, **kwargs):
+        synchronize = kwargs.pop("_schedule_sync", False)
+        update_fields = kwargs.get("update_fields")
+        if self.pk and not self._state.adding and not synchronize and self.schedules.exists():
+            checked = SHIFT_SYNC_FIELDS - {"office"}
+            if update_fields is not None:
+                checked = checked.intersection(update_fields)
+                if "office" in update_fields:
+                    checked = checked.union({"office_id"})
+            if checked:
+                old = type(self).objects.filter(pk=self.pk).values(*checked).first()
+                if old and any(old[field] != getattr(self, field) for field in checked):
+                    raise ValidationError("Use the Shift edit workflow to change a Shift with saved schedules.")
         if self.start_time is not None and self.end_time is not None:
             self.crosses_midnight = self.end_time < self.start_time
             try:
                 self.break_duration_minutes = self.metrics().break_minutes
             except ShiftTimingError:
                 pass  # clean() reports it; legacy rows without break times keep their old value.
+        if update_fields is not None and set(update_fields).intersection(SHIFT_TIMING_FIELDS):
+            kwargs["update_fields"] = {*update_fields, "crosses_midnight", "break_duration_minutes"}
         super().save(*args, **kwargs)
 
     @property
@@ -226,14 +259,22 @@ class Shift(models.Model):
         return f"{self.office.office_code} \u2014 {self.name}"
 
 
+class EmployeeScheduleQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        if set(SCHEDULE_TIMING_FIELDS).intersection(kwargs):
+            kwargs.setdefault("timing_override", True)
+        return super().update(**kwargs)
+
+
 class EmployeeSchedule(models.Model):
     """One employee, one shift, one work date, with the times frozen at creation.
 
     The ``scheduled_*`` datetimes (and grace/early-check-in minutes) are a snapshot of
-    the Shift template. Editing the template later never changes an existing schedule.
+    the Shift template. Eligible future timings can be synchronized through a confirmed Shift edit.
     This status describes the schedule's lifecycle only; attendance outcomes such as
     present/late/absent live on AttendanceRecord.
     """
+    objects = EmployeeScheduleQuerySet.as_manager()
 
     class Status(models.TextChoices):
         PLANNED = "planned", "Planned (draft)"
@@ -245,6 +286,15 @@ class EmployeeSchedule(models.Model):
         MANUAL = "manual", "Manual"
         GENERATED = "generated", "Generated from Shift"
         CONTRACT = "contract", "Generated from contract"
+
+    class CancellationReason(models.TextChoices):
+        MANUAL = "manual", "Manual cancellation"
+        HOLIDAY = "holiday", "Holiday"
+        SHIFT_SYNC = "shift_sync", "Shift synchronization"
+        CONTRACT_SYNC = "contract_sync", "Contract schedule synchronization"
+        APPROVED_LEAVE = "approved_leave", "Approved leave"
+        ASSIGNMENT_TRANSITION = "assignment_transition", "Assignment transition"
+        EMPLOYEE_DEACTIVATION = "employee_deactivation", "Employee deactivation"
 
     @property
     def is_contract_generated(self) -> bool:
@@ -259,6 +309,10 @@ class EmployeeSchedule(models.Model):
     scheduled_break_start_at = models.DateTimeField(null=True, blank=True)
     scheduled_break_end_at = models.DateTimeField(null=True, blank=True)
     scheduled_end_at = models.DateTimeField()
+    timing_override = models.BooleanField(
+        null=True, default=None, editable=False,
+        help_text="Whether this schedule's timing was explicitly set independently of its Shift.",
+    )
     grace_period_minutes = models.PositiveSmallIntegerField(
         null=True, blank=True, help_text="Snapshot of the shift grace period when the schedule was created."
     )
@@ -280,6 +334,12 @@ class EmployeeSchedule(models.Model):
         related_name="cancelled_schedules",
         help_text="Holiday that caused this generated schedule to be automatically cancelled.",
     )
+    cancellation_reason = models.CharField(
+        max_length=24,
+        choices=CancellationReason.choices,
+        blank=True,
+        help_text="Structured reason for the current cancellation; blank means legacy provenance is unknown.",
+    )
     assigned_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="schedules_assigned"
     )
@@ -289,6 +349,7 @@ class EmployeeSchedule(models.Model):
 
     class Meta:
         ordering = ["work_date", "scheduled_start_at"]
+        permissions = [("correct_schedule_timing", "Can correct saved employee schedule timing")]
         indexes = [
             models.Index(fields=["work_date", "status"]),
             models.Index(fields=["shift", "work_date", "schedule_source"]),
@@ -314,6 +375,38 @@ class EmployeeSchedule(models.Model):
         self.scheduled_end_at = snapshot.end
         self.grace_period_minutes = snapshot.grace_minutes
         self.early_checkin_window_minutes = snapshot.early_checkin_minutes
+        self.timing_override = False
+        self._from_shift_snapshot = True
+
+    def save(self, *args, **kwargs):
+        from_shift = kwargs.pop("_timing_from_shift", False) or getattr(self, "_from_shift_snapshot", False)
+        fields = kwargs.get("update_fields")
+        previous_status = None
+        if self.pk and not self._state.adding:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+        if (
+            self.status == self.Status.CANCELLED
+            and not self.cancellation_reason
+            and (self._state.adding or previous_status != self.Status.CANCELLED)
+        ):
+            self.cancellation_reason = self.CancellationReason.MANUAL
+            if fields is not None:
+                kwargs["update_fields"] = {*fields, "cancellation_reason"}
+                fields = kwargs["update_fields"]
+        elif self.status != self.Status.CANCELLED and self.cancellation_reason:
+            self.cancellation_reason = ""
+            if fields is not None:
+                kwargs["update_fields"] = {*fields, "cancellation_reason"}
+                fields = kwargs["update_fields"]
+        if self.pk and not self._state.adding and (fields is None or set(SCHEDULE_TIMING_FIELDS).intersection(fields)):
+            if not from_shift:
+                old = type(self).objects.filter(pk=self.pk).values(*SCHEDULE_TIMING_FIELDS).first()
+                if old and any(old[field] != getattr(self, field) for field in SCHEDULE_TIMING_FIELDS):
+                    self.timing_override = True
+            if fields is not None:
+                kwargs["update_fields"] = {*fields, "timing_override"}
+        super().save(*args, **kwargs)
+        self._from_shift_snapshot = False
 
     def take_snapshot(self):
         """Re-freeze the times from the current shift template (explicit reschedule only)."""
@@ -336,13 +429,15 @@ class EmployeeSchedule(models.Model):
 
     @property
     def scheduled_work_minutes(self):
-        """Scheduled start-to-end minus the planned break (legacy rows: shift break length)."""
-        total = int((self.scheduled_end_at - self.scheduled_start_at).total_seconds() // 60)
-        if self.scheduled_break_start_at and self.scheduled_break_end_at:
-            total -= int((self.scheduled_break_end_at - self.scheduled_break_start_at).total_seconds() // 60)
-        else:
-            total -= self.shift.break_duration_minutes
-        return max(total, 0)
+        minutes = self.saved_interval_minutes
+        return minutes[0] - minutes[1] if minutes is not None else None
+
+    @property
+    def saved_interval_minutes(self):
+        return saved_interval_minutes(
+            self.scheduled_start_at, self.scheduled_break_start_at,
+            self.scheduled_break_end_at, self.scheduled_end_at,
+        )
 
     def clean(self):
         super().clean()
@@ -398,8 +493,10 @@ class EmployeeSchedule(models.Model):
     def schedule_status_label(self):
         from employee_requests.models import EmployeeRequest
 
+        record = getattr(self, "attendance_record", None)
+        if record and record.business_trip_request_id:
+            return f"Business Trip ({self.get_status_display()})"
         if self.status == self.Status.CANCELLED and not self.cancelled_by_holiday_id:
-            record = getattr(self, "attendance_record", None)
             if record and record.status == AttendanceRecord.Status.ON_LEAVE and record.leave_type_name:
                 request = record.leave_request
                 if (
@@ -432,14 +529,13 @@ class EmployeeSchedule(models.Model):
 
     @property
     def break_minutes(self):
-        if self.scheduled_break_start_at and self.scheduled_break_end_at:
-            return int((self.scheduled_break_end_at - self.scheduled_break_start_at).total_seconds() // 60)
-        return self.shift.break_duration_minutes
+        minutes = self.saved_interval_minutes
+        return minutes[1] if minutes is not None else None
 
     @property
     def break_display(self):
-        if not (self.scheduled_break_start_at and self.scheduled_break_end_at):
-            return "Not set"
+        if self.break_minutes is None:
+            return "Unavailable"
         start, end = timezone.localtime(self.scheduled_break_start_at), timezone.localtime(self.scheduled_break_end_at)
         return f"{start:%H:%M}\u2013{end:%H:%M} ({self.break_minutes} min)"
 
@@ -449,6 +545,79 @@ class EmployeeSchedule(models.Model):
 
     def __str__(self):
         return f"{self.employee.employee_id} \u2014 {self.work_date}"
+
+
+class EmployeeDeactivationOperation(models.Model):
+    employee = models.ForeignKey(
+        "employees.Employee", on_delete=models.PROTECT, related_name="deactivation_operations",
+    )
+    assignment = models.ForeignKey(
+        "employees.EmployeeAssignment", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="deactivation_operations",
+    )
+    actor_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="employee_deactivations",
+    )
+    target_status = models.CharField(max_length=20, default="inactive")
+    deactivated_at = models.DateTimeField(default=timezone.now, editable=False)
+    reactivated_at = models.DateTimeField(null=True, blank=True, editable=False)
+    reactivated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="employee_reactivations",
+    )
+    reactivation_assignment = models.ForeignKey(
+        "employees.EmployeeAssignment", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="deactivation_reactivations",
+    )
+    restored_schedule_count = models.PositiveIntegerField(default=0)
+    skipped_schedule_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-deactivated_at", "-pk"]
+        indexes = [models.Index(fields=["employee", "reactivated_at"])]
+
+    def __str__(self):
+        return f"Employee deactivation #{self.pk} — {self.employee}"
+
+
+class EmployeeScheduleDeactivation(models.Model):
+    operation = models.ForeignKey(
+        EmployeeDeactivationOperation, on_delete=models.PROTECT, related_name="schedule_records",
+    )
+    schedule = models.ForeignKey(
+        EmployeeSchedule, on_delete=models.PROTECT, related_name="deactivation_records",
+    )
+    previous_status = models.CharField(max_length=20, choices=EmployeeSchedule.Status.choices)
+    previous_shift = models.ForeignKey(
+        Shift, on_delete=models.PROTECT, related_name="deactivation_records",
+    )
+    previous_work_date = models.DateField()
+    previous_start_at = models.DateTimeField()
+    previous_break_start_at = models.DateTimeField(null=True, blank=True)
+    previous_break_end_at = models.DateTimeField(null=True, blank=True)
+    previous_end_at = models.DateTimeField()
+    previous_grace_period_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    previous_early_checkin_window_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    previous_timing_override = models.BooleanField(null=True, blank=True)
+    restored_at = models.DateTimeField(null=True, blank=True)
+    restoration_skipped_reason = models.TextField(blank=True)
+    restored_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="employee_schedule_restorations",
+    )
+
+    class Meta:
+        ordering = ["schedule_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["operation", "schedule"],
+                name="unique_schedule_per_employee_deactivation",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Schedule #{self.schedule_id} — deactivation #{self.operation_id}"
 
 
 class AttendanceDevice(models.Model):
@@ -612,23 +781,34 @@ class FaceVerificationLog(models.Model):
 
 
 class AttendancePolicy(models.Model):
+    class ClosingMode(models.TextChoices):
+        LEGACY_GRACE = "legacy_grace", "Two hours after scheduled end"
+        END_OF_DAY = "end_of_day", "Midnight after the scheduled end date"
+
     office = models.ForeignKey(
         "organization.Office", on_delete=models.PROTECT, null=True, blank=True,
         related_name="attendance_policies", help_text="Empty office means institution-wide default policy."
+    )
+    shift = models.ForeignKey(
+        Shift, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="attendance_policies",
+        help_text="Leave empty to apply to all shifts in the policy's scope.",
+    )
+    closing_after_end_minutes = models.PositiveIntegerField(
+        null=True, blank=True, verbose_name="Minutes after scheduled end",
+        help_text="Attendance closes at the scheduled end plus this many minutes.",
     )
     policy_name = models.CharField(max_length=100)
     early_checkin_window_minutes = models.PositiveSmallIntegerField(
         default=60,
         help_text="Deprecated and ignored: the early check-in window is defined on the Shift and frozen into each schedule.",
     )
-    absent_after_minutes = models.PositiveSmallIntegerField(
-        default=120,
-        verbose_name="Absent threshold after scheduled start (minutes)",
-        help_text=(
-            "Check-in is no longer accepted this many minutes after the scheduled start; the employee "
-            "is then treated as absent unless corrected. Arriving after the Shift grace period but "
-            "before this threshold is only Late, not Absent."
-        ),
+    closing_mode = models.CharField(
+        max_length=20,
+        choices=ClosingMode.choices,
+        default=ClosingMode.LEGACY_GRACE,
+        verbose_name="Attendance closing mode",
+        help_text="Midnight uses the office timezone and the local date on which the shift ends.",
     )
     require_liveness = models.BooleanField(
         default=True,
@@ -649,28 +829,29 @@ class AttendancePolicy(models.Model):
     class Meta:
         ordering = ["-effective_from"]
         constraints = [
-            models.UniqueConstraint(
-                fields=["office", "effective_from"],
-                condition=Q(office__isnull=False),
-                name="unique_policy_start_per_office",
-            ),
-            models.UniqueConstraint(
-                fields=["effective_from"],
-                condition=Q(office__isnull=True),
-                name="unique_global_policy_start",
+            models.CheckConstraint(
+                condition=Q(closing_after_end_minutes__isnull=False) | Q(closing_mode="end_of_day"),
+                name="policy_closing_configured_or_midnight",
             ),
         ]
 
-    def clean(self):
-        super().clean()
+    @property
+    def closing_rule(self):
+        if self.closing_after_end_minutes is not None:
+            return f"{self.closing_after_end_minutes} minutes after scheduled end"
+        return self.get_closing_mode_display()
+
+    def _validate_scope(self, using=None):
+        if self.shift_id and self.office_id and self.shift.office_id != self.office_id:
+            raise ValidationError({"shift": "Select a shift belonging to the selected office."})
         if not self.effective_from:
             return
         if self.effective_until and self.effective_until < self.effective_from:
             raise ValidationError({"effective_until": "End date cannot be before start date."})
         if self.is_active:
-            # An office-specific policy overrides the institution-wide one, so only policies
-            # with the same scope (same office, or both institution-wide) must not overlap.
-            clashes = AttendancePolicy.objects.filter(is_active=True, office_id=self.office_id).exclude(pk=self.pk)
+            clashes = AttendancePolicy.objects.using(using).filter(
+                is_active=True, office_id=self.office_id, shift_id=self.shift_id,
+            ).exclude(pk=self.pk)
             clashes = clashes.filter(
                 Q(effective_until__isnull=True) | Q(effective_until__gte=self.effective_from)
             )
@@ -683,6 +864,10 @@ class AttendancePolicy(models.Model):
                     f"{clash.policy_name} ({clash.effective_from} to {clash.effective_until or 'open-ended'}). "
                     "Set an end date on it first, or change this period."
                 )
+
+    def clean(self):
+        super().clean()
+        self._validate_scope()
         if not self.require_liveness:
             raise ValidationError(
                 {
@@ -692,6 +877,13 @@ class AttendancePolicy(models.Model):
                     )
                 }
             )
+
+    def save(self, *args, **kwargs):
+        using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+        with transaction.atomic(using=using):
+            # SQLite serializes writers. Validate the stored scope within that write transaction.
+            super().save(*args, **kwargs)
+            self._validate_scope(using)
 
     def __str__(self):
         return f"{self.policy_name} — {self.office or 'Institution-wide'}"
@@ -723,6 +915,14 @@ class AttendanceRecord(models.Model):
     leave_request = models.ForeignKey(
         "employee_requests.EmployeeRequest", on_delete=models.PROTECT, null=True, blank=True,
         related_name="processed_leave_attendance",
+    )
+    BUSINESS_TRIP = "business_trip"
+    EARLY_DEPARTURE = "early_departure"
+    REPORT_STATUS_CHOICES = (*Status.choices, (BUSINESS_TRIP, "Business Trip"), (EARLY_DEPARTURE, "Early Departure"))
+
+    business_trip_request = models.ForeignKey(
+        "employee_requests.EmployeeRequest", on_delete=models.PROTECT, null=True, blank=True,
+        editable=False, related_name="processed_business_trip_attendance",
     )
     leave_type = models.ForeignKey(
         "employee_requests.LeaveType", on_delete=models.PROTECT, null=True, blank=True,
@@ -778,37 +978,116 @@ class AttendanceRecord(models.Model):
 
     @property
     def is_incomplete(self):
-        """Completeness assessment: True when required events are missing.
+        return self.status == self.Status.INCOMPLETE
 
-        A session is incomplete when it has a Check In but is missing
-        one or more of the four required events (Break Out, Break In,
-        Check Out). This is derived from stored events, not from a
-        separate status flag, so it stays accurate even before the
-        closing process runs.
-        """
-        from .services.workflow import CHECK_IN, SEQUENCE, recorded_events
+    @property
+    def is_late(self):
+        return self.late_minutes > 0 or self.status == self.Status.LATE
 
-        if self.first_check_in_at is None:
-            return False
-        events = recorded_events(self)
-        if CHECK_IN not in events:
-            return False
-        return any(kind not in events for kind in SEQUENCE)
+    @property
+    def is_early_departure(self):
+        return bool(self.first_check_in_at and self.last_check_out_at
+                    and self.last_check_out_at < self.schedule.scheduled_end_at)
+
+    @property
+    def punch_facts(self):
+        from .services.workflow import attendance_facts
+
+        if "_punch_facts" not in self.__dict__:
+            self._punch_facts = attendance_facts(self)
+        return self._punch_facts
+
+    @property
+    def missing_event_details(self):
+        from .services.workflow import incomplete_reason
+
+        if self.is_incomplete and not (self.leave_request_id or self.business_trip_request_id):
+            return incomplete_reason(self, self.punch_facts)
+        return ""
+
+    @property
+    def work_duration_label(self):
+        facts = self.punch_facts
+        if facts.final_minutes is not None:
+            return f"{facts.final_minutes} min"
+        if facts.confirmed_minutes is not None:
+            return f"{facts.confirmed_minutes} min confirmed (total provisional)"
+        if self.is_present and self.last_check_out_at and not facts.issue and not self.is_incomplete:
+            from .services.workflow import recorded_events
+
+            if not recorded_events(self):
+                return f"{self.total_work_minutes} min (stored summary)"
+        return "Unavailable"
+
+    @property
+    def duration_difference(self):
+        if self.leave_request_id or self.business_trip_request_id or self.status == self.Status.ON_LEAVE:
+            return None
+        minutes = self.punch_facts.final_minutes
+        expected = self.schedule.scheduled_work_minutes
+        return minutes - expected if minutes is not None and expected is not None else None
+
+    @property
+    def duration_difference_label(self):
+        difference = self.duration_difference
+        if difference is None:
+            return ""
+        if difference < 0:
+            return f"{-difference} min shortfall"
+        if difference > 0:
+            return f"{difference} min excess"
+        return "Expected duration met"
+
+    @property
+    def event_completeness_label(self):
+        if self.is_incomplete:
+            return "Incomplete"
+        if self.punch_facts.final_minutes is not None:
+            return "Complete"
+        if self.business_trip_request_id or self.leave_request_id:
+            return "Exempt"
+        if self.is_present and not self.punch_facts.checkout_at:
+            from django.utils import timezone
+            from .services.scheduling import AmbiguousAttendancePolicy
+            from .services.workflow import attendance_closing_at, attendance_policy_for_schedule
+
+            try:
+                policy = attendance_policy_for_schedule(self.schedule, self)
+            except AmbiguousAttendancePolicy:
+                policy = None
+            closing = attendance_closing_at(self.schedule.scheduled_end_at, self.office, policy)
+            if closing is None:
+                return "Closing policy unavailable"
+            if timezone.now() < closing:
+                return "In Progress"
+            return "Awaiting finalization"
+        return "—"
 
     @property
     def attendance_status_label(self):
+        if self.business_trip_request_id:
+            return "Business Trip"
         if self.status == self.Status.ON_LEAVE and self.leave_type_name:
             return self.leave_type_name
         return self.get_status_display()
 
     @property
     def completeness_label(self):
-        """Short label combining presence and completeness for display."""
-        if not self.is_present:
-            return self.attendance_status_label
-        if self.is_incomplete:
-            return "Present (Incomplete)"
-        return self.attendance_status_label
+        labels = []
+        if self.business_trip_request_id or self.leave_request_id or not self.is_present:
+            labels.append(self.attendance_status_label)
+        if self.is_present and self.status != self.Status.ON_LEAVE:
+            labels.append("Present")
+        if self.is_late and "Late" not in labels:
+            labels.append("Late")
+        if self.is_early_departure:
+            labels.append("Early Departure")
+        if self.is_incomplete and "Incomplete" not in labels:
+            labels.append("Incomplete")
+        if self.is_present and not self.punch_facts.checkout_at and not self.is_incomplete:
+            if not (self.business_trip_request_id or self.leave_request_id):
+                labels.append(self.event_completeness_label)
+        return " · ".join(labels)
 
     def __str__(self):
         return f"{self.employee.employee_id} — {self.schedule.work_date} — {self.status}"
@@ -934,7 +1213,12 @@ class AttendanceEvent(models.Model):
                 # Check Out. Only Check In is required.
                 from .services.workflow import CHECK_IN as _CHECK_IN, recorded_events as _recorded_events
 
-                if _CHECK_IN not in _recorded_events(self.attendance_record):
+                if (
+                    self.attendance_record.last_check_out_at
+                    or expected is None
+                    or (not self.attendance_record.first_check_in_at
+                        and _CHECK_IN not in _recorded_events(self.attendance_record))
+                ):
                     wanted = LABELS.get(expected, "nothing (the session is complete)")
                     raise ValidationError(
                         f"{LABELS[self.event_type]} is not allowed here. The next required event is {wanted}."

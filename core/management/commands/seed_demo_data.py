@@ -452,7 +452,7 @@ class Command(BaseCommand):
                 defaults={
                     "policy_name": policy_name,
                     "early_checkin_window_minutes": 30,
-                    "absent_after_minutes": 180,
+                    "closing_after_end_minutes": 120,
                     "require_liveness": True,
                     "max_failed_attempts": 5,
                     "failed_attempt_lockout_minutes": 15,

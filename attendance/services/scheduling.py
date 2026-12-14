@@ -7,11 +7,13 @@ aware datetimes for one work date, in the office timezone (Asia/Dili by default)
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import logging
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from django.db.models import Q
+from django.core.exceptions import ValidationError
+from django.db import connection, transaction
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -23,6 +25,10 @@ MIN_BREAK_MINUTES = 5
 MAX_BREAK_MINUTES = 4 * 60
 MIN_WORK_MINUTES = 60
 _DAY_SECONDS = 24 * 3600
+SCHEDULE_TIMING_FIELDS = (
+    "scheduled_start_at", "scheduled_break_start_at", "scheduled_break_end_at", "scheduled_end_at",
+)
+SHIFT_TIMING_FIELDS = ("start_time", "break_start_time", "break_end_time", "end_time")
 
 WEEKDAY_NAMES = [
     "Monday",
@@ -127,24 +133,44 @@ def office_timezone(office=None):
 def build_timeline(*, start_time, end_time, break_start_time, break_end_time, work_date: date, tz):
     """Real datetimes (start, break_start, break_end, end) for one work date."""
     base = datetime.combine(work_date, start_time, tzinfo=tz)
-    return (
+    times = (
         base,
         base + timedelta(seconds=_offset(break_start_time, start_time)),
         base + timedelta(seconds=_offset(break_end_time, start_time)),
         base + timedelta(seconds=_offset(end_time, start_time)),
     )
+    if any(value.astimezone(UTC).astimezone(tz).replace(tzinfo=None) != value.replace(tzinfo=None) for value in times):
+        raise ShiftTimingError("start_time", "One of these times does not exist in the office timezone on this date.")
+    if saved_interval_minutes(*times) is None:
+        raise ShiftTimingError("break_start_time", "The scheduled break must lie inside the shift in the office timezone.")
+    return times
+
+
+def saved_interval_minutes(start, break_start, break_end, end):
+    """Return elapsed shift and break minutes for an intact snapshot."""
+    values = (start, break_start, break_end, end)
+    if any(value is None or timezone.is_naive(value) for value in values):
+        return None
+    start, break_start, break_end, end = (value.astimezone(UTC) for value in values)
+    if not start < break_start < break_end < end:
+        return None
+    return (end - start) // timedelta(minutes=1), (break_end - break_start) // timedelta(minutes=1)
 
 
 def build_schedule_snapshot(shift, work_date: date) -> ScheduleSnapshot:
     """Freeze a shift template into concrete times for ``work_date``."""
     compute_shift_metrics(shift.start_time, shift.end_time, shift.break_start_time, shift.break_end_time)
+    try:
+        tz = ZoneInfo(shift.office.timezone) if shift.office.timezone else timezone.get_current_timezone()
+    except ZoneInfoNotFoundError as exc:
+        raise ShiftTimingError("start_time", "Configure a valid office timezone before scheduling.") from exc
     start, break_start, break_end, end = build_timeline(
         start_time=shift.start_time,
         end_time=shift.end_time,
         break_start_time=shift.break_start_time,
         break_end_time=shift.break_end_time,
         work_date=work_date,
-        tz=office_timezone(shift.office),
+        tz=tz,
     )
     return ScheduleSnapshot(
         start=start,
@@ -166,17 +192,31 @@ def holidays_on(office, day: date):
     return Holiday.objects.filter(scope, is_active=True, start_date__lte=day, end_date__gte=day)
 
 
-def policy_for(office, day: date):
-    """Policy in force for ``office`` on ``day``. Office-specific beats institution-wide."""
+class AmbiguousAttendancePolicy(ValueError):
+    """More than one active policy occupies the winning scope."""
+
+
+def policy_for(office, day: date, *, shift=None):
+    """Resolve the policy for an office-owned shift using its schedule work date."""
     from attendance.models import AttendancePolicy
 
+    office_id = office.pk if office is not None else None
+    shift_id = shift.pk if shift is not None else None
     applicable = AttendancePolicy.objects.filter(is_active=True, effective_from__lte=day).filter(
         Q(effective_until__isnull=True) | Q(effective_until__gte=day)
+    ).filter(Q(office_id=office_id) | Q(office__isnull=True)).filter(
+        Q(shift_id=shift_id) | Q(shift__isnull=True)
     )
-    policy = applicable.filter(office=office).order_by("-effective_from").first() if office is not None else None
-    if policy is not None:
-        return policy
-    return applicable.filter(office__isnull=True).order_by("-effective_from").first()
+    scopes = {}
+    for policy in applicable:
+        scopes.setdefault((policy.office_id, policy.shift_id), []).append(policy)
+    for scope in ((office_id, shift_id), (office_id, None), (None, shift_id), (None, None)):
+        matches = scopes.get(scope, [])
+        if len(matches) > 1:
+            raise AmbiguousAttendancePolicy("Multiple attendance policies apply at the same priority for this shift and work date.")
+        if matches:
+            return matches[0]
+    return None
 
 
 def overlapping_schedules(employee_id, start_at, end_at, exclude_pk=None, exclude_pk__in=None):
@@ -193,6 +233,172 @@ def overlapping_schedules(employee_id, start_at, end_at, exclude_pk=None, exclud
     if exclude_pk__in:
         queryset = queryset.exclude(pk__in=list(exclude_pk__in))
     return queryset
+
+
+def lock_sqlite_schedule_writer():
+    from attendance.models import EmployeeSchedule
+
+    if connection.vendor == "sqlite":
+        EmployeeSchedule.objects.filter(pk__isnull=True).update(status=F("status"))
+
+
+def lock_schedule_scope(office_id):
+    """Serialize changes to schedules in the same office in primary-key order."""
+    from attendance.models import EmployeeSchedule
+    from employees.models import Employee, EmployeeAssignment
+
+    lock_sqlite_schedule_writer()
+    assignments = EmployeeAssignment.objects.filter(
+        Q(position__office_id=office_id) | Q(schedules__shift__office_id=office_id),
+    )
+    employees = Employee.objects.filter(pk__in=assignments.values("employee_id")).order_by("pk")
+    employee_lock = {"no_key": True} if connection.vendor == "postgresql" else {}
+    list(employees.select_for_update(**employee_lock).values_list("pk", flat=True))
+    office_schedules = EmployeeSchedule.objects.filter(shift__office_id=office_id)
+    list(EmployeeSchedule.objects.filter(pk__in=office_schedules.values("pk"))
+         .order_by("pk").select_for_update().values_list("pk", flat=True))
+
+
+def schedule_timing_values(schedule):
+    return tuple(getattr(schedule, field) for field in SCHEDULE_TIMING_FIELDS)
+
+
+def snapshot_timing_values(snapshot):
+    return (snapshot.start, snapshot.break_start, snapshot.break_end, snapshot.end)
+
+
+def individual_timing_reason(schedule, baseline):
+    if schedule.timing_override:
+        return "Individual timing override."
+    if schedule.timing_override is None:
+        try:
+            baseline_times = snapshot_timing_values(build_schedule_snapshot(baseline, schedule.work_date))
+        except ShiftTimingError:
+            baseline_times = None
+        if schedule_timing_values(schedule) != baseline_times:
+            return "Legacy timing differs from the saved Shift template. Review as an individual schedule."
+    return ""
+
+
+def schedule_audit_timing(schedule):
+    return {field: value.isoformat() if value is not None else None
+            for field, value in zip(SCHEDULE_TIMING_FIELDS, schedule_timing_values(schedule))}
+
+
+def _recurrence_exclusion(schedule, shift, targets):
+    if not shift.is_active or not shift.recurring_schedule_enabled:
+        return "Shift or General Schedule is inactive."
+    if (not shift.recurrence_start_date or not shift.recurrence_end_date
+            or not shift.recurrence_start_date <= schedule.work_date <= shift.recurrence_end_date):
+        return "Date outside the recurrence period."
+    if schedule.work_date.weekday() not in shift.working_days_list:
+        return "Date is outside the working days."
+    if holidays_on(shift.office, schedule.work_date).exists():
+        return "Date is a holiday."
+    if shift.target_assignment_mode == "specific" and schedule.employee_assignment_id not in targets:
+        return "Assignment is outside the recurrence targets."
+    return ""
+
+
+@dataclass
+class ScheduleTimingChange:
+    schedule: object
+    disposition: str
+    reason: str = ""
+    snapshot: ScheduleSnapshot | None = None
+
+    @property
+    def expected_minutes(self):
+        if self.snapshot is None:
+            return None
+        span, break_minutes = saved_interval_minutes(*snapshot_timing_values(self.snapshot))
+        return span - break_minutes
+
+
+def shift_schedule_plan(shift, previous, effective_date, targets, *, now):
+    """Preview timing changes and recurrence cancellations on saved schedules."""
+    from attendance.models import EmployeeSchedule, FaceVerificationLog
+    from employees.models import Employee
+
+    changes = []
+    schedules = EmployeeSchedule.objects.filter(shift_id=shift.pk).select_related(
+        "employee_assignment__employee", "employee_assignment__position",
+    ).annotate(has_evidence=Exists(FaceVerificationLog.objects.filter(schedule_id=OuterRef("pk"))))
+    schedules = schedules.select_related("attendance_record").order_by("work_date", "pk")
+    for schedule in schedules:
+        assignment = schedule.employee_assignment
+        snapshot = None
+        disposition = "Protected"
+        if hasattr(schedule, "attendance_record") or schedule.has_evidence:
+            reason = "Attendance, verification evidence, or a processed decision exists."
+        elif schedule.status not in EmployeeSchedule.LIVE_STATUSES:
+            reason = "Schedule is cancelled or completed."
+        elif schedule.scheduled_start_at <= now:
+            reason = "Schedule has already started."
+        elif reason := individual_timing_reason(schedule, previous):
+            pass
+        elif effective_date is not None and schedule.work_date < effective_date:
+            reason = "Work date precedes the effective date."
+        elif schedule.is_generated and (shift.recurring_schedule_enabled or previous.recurring_schedule_enabled or not shift.is_active) and (
+            reason := _recurrence_exclusion(schedule, shift, targets)
+        ):
+            disposition = "Cancel"
+        elif effective_date is None:
+            reason = "No timing change applies."
+        elif not shift.is_active:
+            reason = "Shift is inactive."
+        elif holidays_on(shift.office, schedule.work_date).exists():
+            reason = "Date is a holiday."
+        elif (assignment.position.office_id != shift.office_id
+              or assignment.employee.employment_status != Employee.EmploymentStatus.ACTIVE
+              or assignment.start_date > schedule.work_date
+              or (assignment.end_date and assignment.end_date < schedule.work_date)
+              or (assignment.employee.contract_end_date and assignment.employee.contract_end_date < schedule.work_date)):
+            reason = "Assignment or employment is ineligible on this work date."
+        else:
+            try:
+                snapshot = build_schedule_snapshot(shift, schedule.work_date)
+            except ShiftTimingError as exc:
+                reason = exc.message
+            else:
+                if snapshot.start <= now:
+                    snapshot = None
+                    reason = "Proposed start has already passed."
+                elif overlapping_schedules(assignment.employee_id, snapshot.start, snapshot.end, exclude_pk=schedule.pk).exists():
+                    snapshot = None
+                    reason = "Proposed interval overlaps another saved schedule."
+                elif any(
+                    change.snapshot is not None
+                    and change.schedule.employee_assignment.employee_id == assignment.employee_id
+                    and change.snapshot.start < snapshot.end and change.snapshot.end > snapshot.start
+                    for change in changes
+                ):
+                    snapshot = None
+                    reason = "Proposed interval overlaps another proposed change."
+                else:
+                    disposition, reason = "Update", ""
+        changes.append(ScheduleTimingChange(schedule, disposition, reason, snapshot))
+    return changes
+
+
+def apply_shift_timing_plan(changes, actor_user):
+    from audittrail.models import AuditLog
+    from audittrail.services import log_action
+
+    for change in changes:
+        if change.snapshot is None:
+            continue
+        schedule = change.schedule
+        if min(schedule.scheduled_start_at, change.snapshot.start) <= timezone.now():
+            raise ValidationError("A schedule started after the impact preview. Review the plan again.")
+        before = schedule_audit_timing(schedule)
+        for field, value in zip(SCHEDULE_TIMING_FIELDS, snapshot_timing_values(change.snapshot)):
+            setattr(schedule, field, value)
+        schedule.timing_override = False
+        schedule.save(update_fields=[*SCHEDULE_TIMING_FIELDS, "timing_override", "updated_at"], _timing_from_shift=True)
+        log_action(actor_user=actor_user, office=schedule.office, action=AuditLog.Action.UPDATE,
+                   entity_type="EmployeeSchedule", object_id=schedule.pk, before_data=before,
+                   after_data=schedule_audit_timing(schedule), reason="Shift timing synchronization.")
 
 
 def assignment_position_label(assignment) -> str:
@@ -213,7 +419,9 @@ def format_local(value, work_date=None) -> str:
     return text
 
 
-def format_minutes(minutes: int) -> str:
+def format_minutes(minutes: int | None) -> str:
+    if minutes is None:
+        return "Unavailable"
     hours, rest = divmod(int(minutes), 60)
     if hours and rest:
         return f"{hours} h {rest} min"
@@ -263,7 +471,9 @@ def get_eligible_assignments_for_shift(shift, target_date: date | None = None):
     if target_date is not None:
         qs = qs.filter(
             start_date__lte=target_date,
-        ).filter(Q(end_date__isnull=True) | Q(end_date__gte=target_date))
+        ).filter(Q(end_date__isnull=True) | Q(end_date__gte=target_date)).filter(
+            Q(employee__contract_end_date__isnull=True) | Q(employee__contract_end_date__gte=target_date),
+        )
     return qs.select_related("employee", "position__office", "position__department")
 
 
@@ -272,6 +482,10 @@ def generate_schedules_for_shift(
     actor_user=None,
     start_date: date | None = None,
     end_date: date | None = None,
+    *,
+    previous_shift=None,
+    assignment_id=None,
+    restore_holiday_cancelled=True,
 ) -> GenerationResult:
     """Generate routine EmployeeSchedule instances from a Shift's General Schedule configuration.
 
@@ -280,7 +494,9 @@ def generate_schedules_for_shift(
     Freezes snapshot times at creation.
     Reports conflicts without creating overlapping schedules.
     """
-    from attendance.models import EmployeeSchedule
+    from attendance.models import EmployeeSchedule, FaceVerificationLog
+    from audittrail.models import AuditLog
+    from audittrail.services import log_action
 
     result = GenerationResult()
     if not shift.is_active or not getattr(shift, "recurring_schedule_enabled", False):
@@ -309,11 +525,16 @@ def generate_schedules_for_shift(
             continue
 
         assignments = list(get_eligible_assignments_for_shift(shift, target_date=current_date))
+        if assignment_id is not None:
+            assignments = [assignment for assignment in assignments if assignment.pk == assignment_id]
         if not assignments:
             current_date += timedelta(days=1)
             continue
 
         snapshot = build_schedule_snapshot(shift, current_date)
+        if snapshot.start <= timezone.now():
+            current_date += timedelta(days=1)
+            continue
 
         for assignment in assignments:
             # Check existing schedules for this assignment and date
@@ -339,6 +560,14 @@ def generate_schedules_for_shift(
                 cancelled_by_holiday__isnull=False,
             ).first()
             if cancelled_by_hol is not None:
+                if not restore_holiday_cancelled:
+                    result.skipped_existing_count += 1
+                    continue
+                if (cancelled_by_hol.scheduled_start_at <= timezone.now()
+                        or individual_timing_reason(cancelled_by_hol, previous_shift or shift)
+                        or cancelled_by_hol.face_verification_logs.exists()):
+                    result.skipped_existing_count += 1
+                    continue
                 # Check for overlap before restoring
                 clash = overlapping_schedules(
                     assignment.employee_id, snapshot.start, snapshot.end, exclude_pk=cancelled_by_hol.pk
@@ -353,18 +582,22 @@ def generate_schedules_for_shift(
                     continue
                 cancelled_by_hol.status = EmployeeSchedule.Status.SCHEDULED
                 cancelled_by_hol.cancelled_by_holiday = None
+                cancelled_by_hol.cancellation_reason = ""
                 cancelled_by_hol.apply_snapshot(snapshot)
                 cancelled_by_hol.notes = (
                     f"{cancelled_by_hol.notes}\nRestored by General Schedule generator on {timezone.localdate()}."
                 ).strip()
                 cancelled_by_hol.save(
                     update_fields=[
-                        "status", "cancelled_by_holiday", "scheduled_start_at",
+                        "status", "cancelled_by_holiday", "cancellation_reason", "scheduled_start_at",
                         "scheduled_break_start_at", "scheduled_break_end_at",
                         "scheduled_end_at", "grace_period_minutes",
-                        "early_checkin_window_minutes", "notes", "updated_at",
+                        "early_checkin_window_minutes", "timing_override", "notes", "updated_at",
                     ]
                 )
+                log_action(actor_user=actor_user, office=shift.office, action=AuditLog.Action.UPDATE,
+                           entity_type="EmployeeSchedule", object_id=cancelled_by_hol.pk,
+                           after_data=schedule_audit_timing(cancelled_by_hol), reason="Restored by Shift General Schedule.")
                 result.restored_count += 1
                 continue
 
@@ -400,6 +633,9 @@ def generate_schedules_for_shift(
             schedule.apply_snapshot(snapshot)
             schedule.full_clean()
             schedule.save()
+            log_action(actor_user=actor_user, office=shift.office, action=AuditLog.Action.CREATE,
+                       entity_type="EmployeeSchedule", object_id=schedule.pk,
+                       after_data=schedule_audit_timing(schedule), reason="Generated from Shift General Schedule.")
             result.created_count += 1
 
         current_date += timedelta(days=1        )
@@ -407,16 +643,22 @@ def generate_schedules_for_shift(
     return result
 
 
-def sync_shift_general_schedule_changes(shift, actor_user=None) -> GenerationResult:
+@transaction.atomic
+def sync_shift_general_schedule_changes(shift, actor_user=None, *, effective_date=None, previous_shift=None) -> GenerationResult:
     """Synchronize schedules when a Shift's General Schedule settings are modified.
 
     Never modifies past schedules (< today) or schedules with attendance records/events.
     Cancels future generated schedules that no longer match the recurrence pattern.
     Generates new schedules for the updated pattern.
     """
-    from attendance.models import EmployeeSchedule
+    from attendance.models import EmployeeSchedule, FaceVerificationLog
+    from audittrail.models import AuditLog
+    from audittrail.services import log_action
 
-    today = timezone.localdate()
+    lock_schedule_scope(shift.office_id)
+    shift = type(shift).objects.select_for_update().get(pk=shift.pk)
+    now = timezone.now()
+    today = timezone.localdate(now, timezone=office_timezone(shift.office))
     result = GenerationResult()
 
     # Query future generated schedules for this shift without attendance records.
@@ -424,58 +666,44 @@ def sync_shift_general_schedule_changes(shift, actor_user=None) -> GenerationRes
     # never be cancelled or recreated by the branch-wide Shift General Schedule sync.
     future_generated = EmployeeSchedule.objects.filter(
         shift=shift,
-        work_date__gte=today,
+        scheduled_start_at__gt=now,
         schedule_source=EmployeeSchedule.ScheduleSource.GENERATED,
         attendance_record__isnull=True,
+    ).exclude(timing_override=True).exclude(
+        Exists(FaceVerificationLog.objects.filter(schedule_id=OuterRef("pk")))
     )
+    if effective_date is not None:
+        future_generated = future_generated.filter(work_date__gte=effective_date)
 
-    if not shift.is_active or not getattr(shift, "recurring_schedule_enabled", False):
-        # Cancel all future live generated schedules
-        to_cancel = future_generated.filter(status__in=EmployeeSchedule.LIVE_STATUSES)
-        count = to_cancel.update(
-            status=EmployeeSchedule.Status.CANCELLED,
-            notes="Cancelled: Shift General Schedule was deactivated or recurrence disabled.",
-        )
-        result.cancelled_count += count
-        return result
-
-    # Recurring is enabled: cancel future schedules outside the new parameters
-    working_days = set(shift.working_days_list)
+    targets = set(shift.target_assignments.values_list("pk", flat=True))
     rec_start = shift.recurrence_start_date or today
     rec_end = shift.recurrence_end_date or today
 
     # Check each future live generated schedule
     for sched in future_generated.filter(status__in=EmployeeSchedule.LIVE_STATUSES):
-        should_cancel = False
-        reason = ""
-        if sched.work_date < rec_start or sched.work_date > rec_end:
-            should_cancel = True
-            reason = "Date outside new recurrence period."
-        elif sched.work_date.weekday() not in working_days:
-            should_cancel = True
-            reason = "Day of week no longer in working days."
-        elif holidays_on(shift.office, sched.work_date).exists():
-            should_cancel = True
-            reason = "Date is a holiday."
-        elif shift.target_assignment_mode == "specific":
-            if not shift.target_assignments.filter(pk=sched.employee_assignment_id).exists():
-                should_cancel = True
-                reason = "Employee assignment removed from specific targets."
-
-        if should_cancel:
+        if individual_timing_reason(sched, previous_shift or shift):
+            continue
+        reason = _recurrence_exclusion(sched, shift, targets)
+        if reason:
+            previous_status = sched.status
             sched.status = EmployeeSchedule.Status.CANCELLED
+            sched.cancellation_reason = EmployeeSchedule.CancellationReason.SHIFT_SYNC
             sched.notes = f"{sched.notes}\nCancelled: {reason}".strip()
-            sched.save(update_fields=["status", "notes", "updated_at"])
+            sched.save(update_fields=["status", "cancellation_reason", "notes", "updated_at"])
+            log_action(actor_user=actor_user, office=shift.office, action=AuditLog.Action.UPDATE,
+                       entity_type="EmployeeSchedule", object_id=sched.pk, before_data={"status": previous_status},
+                       after_data={"status": sched.status}, reason=reason)
             result.cancelled_count += 1
 
     # Now generate schedules for the valid period (from max(today, rec_start) to rec_end)
-    gen_start = max(today, rec_start)
-    if gen_start <= rec_end:
+    gen_start = max(today, rec_start, effective_date or today)
+    if shift.is_active and shift.recurring_schedule_enabled and gen_start <= rec_end:
         gen_res = generate_schedules_for_shift(
             shift,
             actor_user=actor_user,
             start_date=gen_start,
             end_date=rec_end,
+            previous_shift=previous_shift,
         )
         result.created_count += gen_res.created_count
         result.skipped_existing_count += gen_res.skipped_existing_count
@@ -498,10 +726,11 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
     """
     # Contract schedules are owned by employees.services.contract_scheduling. Only
     # generated Shift General Schedules are changed by this branch-wide sync.
-    from attendance.models import EmployeeSchedule, Holiday, Shift
+    from attendance.models import EmployeeSchedule, FaceVerificationLog, Holiday, Shift
     from django.utils import timezone
 
-    today = timezone.localdate()
+    now = timezone.now()
+    today = timezone.localdate(now)
     result = GenerationResult()
 
     # Contract schedules are owned by employees.services.contract_scheduling. Only
@@ -524,23 +753,29 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
             sched_scope,
             work_date__gte=max(today, hol.start_date),
             work_date__lte=hol.end_date,
+            scheduled_start_at__gt=now,
             schedule_source=EmployeeSchedule.ScheduleSource.GENERATED,
             status__in=EmployeeSchedule.LIVE_STATUSES,
             attendance_record__isnull=True,
-        )
+        ).exclude(Exists(FaceVerificationLog.objects.filter(schedule_id=OuterRef("pk"))))
         for sched in target_schedules:
+            if sched.scheduled_start_at <= timezone.now():
+                continue
             sched.status = EmployeeSchedule.Status.CANCELLED
             sched.cancelled_by_holiday = hol
+            sched.cancellation_reason = EmployeeSchedule.CancellationReason.HOLIDAY
             sched.notes = f"{sched.notes}\nAutomatically cancelled due to holiday: {hol.name} ({hol.scope_label})".strip()
-            sched.save(update_fields=["status", "cancelled_by_holiday", "notes", "updated_at"])
+            sched.save(update_fields=["status", "cancelled_by_holiday", "cancellation_reason", "notes", "updated_at"])
             result.cancelled_count += 1
 
     holiday_cancelled_qs = EmployeeSchedule.objects.filter(
         work_date__gte=today,
+        scheduled_start_at__gt=now,
+        attendance_record__isnull=True,
         schedule_source=EmployeeSchedule.ScheduleSource.GENERATED,
         status=EmployeeSchedule.Status.CANCELLED,
         cancelled_by_holiday__isnull=False,
-    )
+    ).exclude(Exists(FaceVerificationLog.objects.filter(schedule_id=OuterRef("pk"))))
     if office is not None:
         holiday_cancelled_qs = holiday_cancelled_qs.filter(shift__office=office)
 
@@ -554,6 +789,8 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
             continue
 
         shift = sched.shift
+        if individual_timing_reason(sched, shift):
+            continue
         if (
             shift.is_active
             and shift.recurring_schedule_enabled
@@ -568,6 +805,8 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
                     continue
 
                 snapshot = build_schedule_snapshot(shift, sched.work_date)
+                if min(sched.scheduled_start_at, snapshot.start) <= timezone.now():
+                    continue
                 clash = overlapping_schedules(
                     assignment.employee_id, snapshot.start, snapshot.end, exclude_pk=sched.pk
                 ).first()
@@ -577,6 +816,7 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
 
                 sched.status = EmployeeSchedule.Status.SCHEDULED
                 sched.cancelled_by_holiday = None
+                sched.cancellation_reason = ""
                 sched.apply_snapshot(snapshot)
                 sched.notes = f"{sched.notes}\nRestored: Holiday is no longer active.".strip()
                 sched.save(
@@ -584,7 +824,7 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
                         "status", "cancelled_by_holiday", "scheduled_start_at",
                         "scheduled_break_start_at", "scheduled_break_end_at",
                         "scheduled_end_at", "grace_period_minutes",
-                        "early_checkin_window_minutes", "notes", "updated_at",
+                        "early_checkin_window_minutes", "cancellation_reason", "notes", "updated_at",
                     ]
                 )
                 result.restored_count += 1
@@ -594,9 +834,10 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
         work_date__gte=today,
     )
     if holiday is not None and holiday.pk:
-        contract_schedules = contract_schedules.filter(
-            Q(shift__office_id=holiday.office_id) | Q(cancelled_by_holiday=holiday)
-        )
+        if holiday.office_id is not None:
+            contract_schedules = contract_schedules.filter(
+                Q(shift__office_id=holiday.office_id) | Q(cancelled_by_holiday=holiday)
+            )
     elif office is not None:
         contract_schedules = contract_schedules.filter(shift__office=office)
     employee_ids = contract_schedules.values_list(

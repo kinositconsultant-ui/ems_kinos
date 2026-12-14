@@ -1,5 +1,7 @@
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, time, timedelta
 import os
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 import cv2
@@ -9,7 +11,8 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import Client, TestCase
+from django.db import connection, connections
+from django.test import Client, TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
@@ -28,6 +31,7 @@ from .models import (
 )
 from .services.face_encryption import encrypt_embedding
 from .services.face_engine import FaceEngineError
+from .services.workflow import decide_next_event
 
 
 class KioskFixtureMixin:
@@ -96,7 +100,7 @@ class KioskFixtureMixin:
             effective_from=self.today - timedelta(days=1),
             effective_until=self.today + timedelta(days=30),
             early_checkin_window_minutes=30,
-            absent_after_minutes=180,
+            closing_after_end_minutes=120,
             require_liveness=True,
         )
         self.schedule = self._create_schedule()
@@ -145,6 +149,7 @@ class KioskFixtureMixin:
         detections=None,
         now=None,
         engine_failure=None,
+        attendance_action=None,
     ):
         face_row = np.zeros(15, dtype=np.float32)
         engine = Mock()
@@ -162,6 +167,8 @@ class KioskFixtureMixin:
             "device_id": str(device_id or self.device.pk),
             "image": image or self._encoded_image(),
         }
+        if attendance_action is not None:
+            data["attendance_action"] = attendance_action
         engine_patch = (
             patch(
                 "attendance.services.face_attendance.get_face_engine",
@@ -188,6 +195,43 @@ class KioskFixtureMixin:
             with patch("attendance.views.timezone.now", return_value=now):
                 return self.client.post(reverse("attendance:kiosk-verify"), data=data)
 
+
+
+class ConcurrentKioskCaptureTests(KioskFixtureMixin, TransactionTestCase):
+    def test_simultaneous_verified_scans_store_one_check_in(self):
+        preflight = Barrier(2)
+
+        def decide(*args, **kwargs):
+            event = decide_next_event(*args, **kwargs)
+            if not connection.in_atomic_block:
+                preflight.wait(timeout=5)
+            return event
+
+        def capture():
+            client = Client()
+            client.cookies.update(self.client.cookies)
+            try:
+                return client.post(reverse("attendance:kiosk-verify"), {
+                    "device_id": self.device.pk, "image": self._encoded_image(),
+                })
+            finally:
+                connections.close_all()
+
+        verified = {
+            "employee_id": self.employee.pk, "match_result": "matched", "match_score": 0.99,
+            "liveness_result": "passed", "liveness_score": 0.99,
+        }
+        with (
+            patch("attendance.views.verify_attendance_frame", return_value=verified),
+            patch("attendance.views.timezone.now", return_value=self.now),
+            patch("attendance.views.decide_next_event", side_effect=decide),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            requests = [pool.submit(capture) for _ in range(2)]
+            responses = {response.status_code: response.json() for response in (task.result(timeout=10) for task in requests)}
+        self.assertEqual(set(responses), {200, 409}, responses)
+        self.assertEqual(responses[409]["stage"], "duplicate")
+        self.assertEqual(list(AttendanceEvent.objects.values_list("event_type", flat=True)), ["check_in"])
 
 
 class FaceAttendanceKioskTests(KioskFixtureMixin, TestCase):
@@ -386,6 +430,41 @@ class FaceAttendanceKioskTests(KioskFixtureMixin, TestCase):
             FaceVerificationLog.objects.get().liveness_result,
             FaceVerificationLog.LivenessResult.PASSED,
         )
+
+    def test_end_of_day_routes_adjacent_midnight_scans_to_the_correct_schedule(self):
+        day = self.today
+        midnight = timezone.make_aware(datetime.combine(day + timedelta(days=1), time.min))
+        AttendancePolicy.objects.update(closing_mode=AttendancePolicy.ClosingMode.END_OF_DAY, closing_after_end_minutes=None)
+        self.schedule.scheduled_start_at = midnight - timedelta(hours=15)
+        self.schedule.scheduled_end_at = midnight - timedelta(hours=7)
+        self.schedule.save(update_fields=["scheduled_start_at", "scheduled_end_at"])
+        next_shift = Shift.objects.create(office=self.office, shift_code="KSK-NEXT", name="Next Shift",
+            start_time=time.min, end_time=time(8))
+        next_schedule = EmployeeSchedule.objects.create(
+            employee_assignment=self.assignment, shift=next_shift, work_date=day + timedelta(days=1),
+            scheduled_start_at=midnight, scheduled_end_at=midnight + timedelta(hours=8),
+        )
+        self.assertEqual(self._post_capture(now=midnight - timedelta(seconds=1)).status_code, 200)
+        self.assertEqual(self._post_capture(now=midnight).status_code, 200)
+        self.assertEqual(set(AttendanceRecord.objects.values_list("schedule_id", flat=True)),
+                         {self.schedule.pk, next_schedule.pk})
+
+    def test_end_of_day_overlapping_windows_never_guess_the_schedule(self):
+        start = self.now.replace(second=0, microsecond=0)
+        AttendancePolicy.objects.update(closing_mode=AttendancePolicy.ClosingMode.END_OF_DAY, closing_after_end_minutes=None)
+        EmployeeSchedule.objects.filter(pk=self.schedule.pk).update(
+            scheduled_start_at=start - timedelta(hours=8), scheduled_end_at=start,
+        )
+        next_shift = Shift.objects.create(office=self.office, shift_code="KSK-ADJ", name="Adjacent Shift",
+            start_time=time(12), end_time=time(20))
+        EmployeeSchedule.objects.create(
+            employee_assignment=self.assignment, shift=next_shift, work_date=self.today,
+            scheduled_start_at=start, scheduled_end_at=start + timedelta(hours=8),
+        )
+        response = self._post_capture()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("More than one valid schedule", response.json()["message"])
+        self.assertFalse(AttendanceEvent.objects.exists())
 
     def _four_events(self):
         offsets = (0, 30, 90, 180)  # minutes after the first scan

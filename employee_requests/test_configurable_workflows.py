@@ -173,7 +173,7 @@ class ConfigurableWorkflowTests(TestCase):
         trip_schedule.refresh_from_db()
         self.assertEqual(schedule.status, "cancelled")
         self.assertEqual(trip_schedule.status, "scheduled")
-        self.assertFalse(AttendanceRecord.objects.filter(schedule=trip_schedule).exists())
+        self.assertEqual(AttendanceRecord.objects.get(schedule=trip_schedule).business_trip_request_id, trip.pk)
         self.assertEqual(AttendanceRecord.objects.get(schedule=schedule).leave_type_name, self.leave.name)
         legacy_request.refresh_from_db()
         self.assertIsNone(legacy_request.workflow_version_id)

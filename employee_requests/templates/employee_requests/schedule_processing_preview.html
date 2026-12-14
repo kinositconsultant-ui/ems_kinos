@@ -41,7 +41,7 @@
   </li>
   {% endfor %}
 </ul>
-{% elif object.request_type == 'leave' %}
+{% elif object.request_type == 'leave' or object.request_type == 'business_trip' %}
 <section class="card border-0 shadow-sm mb-3">
   <div class="card-header bg-transparent"><h2 class="h5 mb-0">Target schedules ({{ preview.targets|length }})</h2></div>
   <div class="card-body">
@@ -51,7 +51,7 @@
       <tr>
         <td>{{ t.schedule_id }}</td><td>{{ t.work_date }}</td><td>{{ t.shift }}<br><small>{{ t.starts_at|date:"Y-m-d H:i T" }} – {{ t.ends_at|date:"Y-m-d H:i T" }}</small></td><td>{{ t.schedule_source|default:"&mdash;" }}</td>
         <td>{{ t.schedule_status }}</td><td>{% if t.has_actual_attendance %}Yes{% else %}No{% endif %}</td>
-        <td>{% if t.action == 'cancel' %}<span class="text-warning">Record leave</span>{% elif t.action == 'noop' %}<span class="text-body-secondary">No change</span>{% else %}<span class="text-danger">Blocked</span>{% endif %}</td>
+        <td>{% if t.action == 'cancel' %}<span class="text-warning">Record leave</span>{% elif t.action == 'cover' %}<span class="text-primary">Record Business Trip</span>{% elif t.action == 'noop' %}<span class="text-body-secondary">No change</span>{% else %}<span class="text-danger">Blocked</span>{% endif %}</td>
         <td>{{ t.reason }}{% if t.existing_cancel_note %}<br><small class="text-body-secondary">{{ t.existing_cancel_note }}</small>{% endif %}</td>
       </tr>
       {% endfor %}
@@ -60,6 +60,15 @@
     <p class="text-body-secondary mb-0">No schedules matched the approved request period. No changes can be applied.</p>
     {% endif %}
   </div>
+</section>
+{% endif %}
+
+{% if preview.uncovered_dates %}
+<section class="mb-3">
+  <h2 class="h5">Dates without a matching schedule</h2>
+  <ul>
+    {% for day, reason in preview.uncovered_dates %}<li>{{ day }} &mdash; {{ reason }}</li>{% endfor %}
+  </ul>
 </section>
 {% endif %}
 

@@ -1,0 +1,63 @@
+{% extends "adminlte/page.html" %}
+
+{% block page_title %}{{ page_title }}{% endblock %}
+
+{% block breadcrumb %}
+    <li class="breadcrumb-item"><a href="{{ back_url }}">Schedule Details</a></li>
+    <li class="breadcrumb-item active">{{ page_title }}</li>
+{% endblock %}
+
+{% block content %}
+    <section class="card border-0 shadow-sm">
+        <div class="card-header bg-transparent border-0 pt-4 px-4">
+            <h1 class="h4 fw-semibold mb-1">{{ page_title }}</h1>
+            <p class="text-body-secondary mb-0">{{ schedule.employee_label }} &middot; {{ schedule.work_date }} &middot; {{ schedule.shift }}</p>
+        </div>
+        <div class="card-body px-4">
+            <div class="alert alert-warning" role="note">
+                {% if recovery_type == "deactivation" %}
+                    This schedule has recorded employee-deactivation provenance. Its previous status was
+                    <strong>{{ previous_status_display|default:"unavailable" }}</strong>; that status will be preserved.
+                    Recovery is explicit and audited.
+                {% else %}
+                    This legacy cancelled schedule has no recorded cancellation cause or previous status. Recovery is never automatic.
+                    Review available evidence and explicitly choose Draft or Published. This action is audited.
+                {% endif %}
+            </div>
+            {% if eligible %}
+                <h2 class="h6">Timing preview</h2>
+                <p class="small text-body-secondary">{{ timing_basis }}</p>
+                <dl class="row">{% for label, value in timing_rows %}<dt class="col-sm-3 text-body-secondary">{{ label }}</dt><dd class="col-sm-9">{{ value }}</dd>{% endfor %}</dl>
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+                    {% if recovery_type != "deactivation" %}
+                        <fieldset class="mb-3">
+                            <legend class="form-label">{{ form.target_status.label }}</legend>
+                            {% for choice in form.target_status %}
+                                <div class="form-check">
+                                    {{ choice.tag }}
+                                    <label class="form-check-label" for="{{ choice.id_for_label }}">{{ choice.choice_label }}</label>
+                                </div>
+                            {% endfor %}
+                            {% for error in form.target_status.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
+                        </fieldset>
+                    {% endif %}
+                    <div class="mb-3">
+                        <label class="form-label" for="{{ form.reason.id_for_label }}">{{ form.reason.label }}</label>
+                        {{ form.reason }}
+                        <div class="form-text">{{ form.reason.help_text }}</div>
+                        {% for error in form.reason.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
+                    </div>
+                    <div class="d-flex justify-content-end gap-2">
+                        <a class="btn btn-outline-secondary" href="{{ back_url }}">Cancel</a>
+                        <button class="btn btn-warning" type="submit">Recover this schedule</button>
+                    </div>
+                </form>
+            {% else %}
+                <div class="alert alert-danger mb-0" role="alert">{{ blocked_reason }}</div>
+                <div class="d-flex justify-content-end mt-3"><a class="btn btn-outline-secondary" href="{{ back_url }}">Back</a></div>
+            {% endif %}
+        </div>
+    </section>
+{% endblock %}

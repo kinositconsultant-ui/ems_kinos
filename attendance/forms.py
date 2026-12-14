@@ -121,6 +121,11 @@ class ShiftForm(AttendanceModelForm):
     Includes General Schedule (recurring schedule) configuration directly on the Shift.
     """
 
+    effective_work_date = forms.DateField(
+        required=False, widget=forms.DateInput(attrs={"type": "date", "class": "form-control"}),
+        help_text="First work date eligible for synchronization after a timing or break edit.",
+    )
+
     working_days = forms.MultipleChoiceField(
         choices=WEEKDAY_CHOICES,
         widget=forms.CheckboxSelectMultiple,
@@ -284,12 +289,20 @@ class ShiftForm(AttendanceModelForm):
         if w_days:
             instance.working_days = [int(d) for d in w_days]
         if commit:
-            instance.save()
+            instance.save(_schedule_sync=getattr(self, "confirmed_schedule_sync", False))
             self.save_m2m()
             if instance.target_assignment_mode == Shift.TargetAssignmentMode.ALL_ELIGIBLE:
                 instance.target_assignments.clear()
         return instance
 
+
+
+class ScheduleTimingCorrectionForm(forms.Form):
+    start_time = forms.TimeField(label="Scheduled start", widget=forms.TimeInput(attrs={"type": "time", "step": 1}))
+    break_start_time = forms.TimeField(label="Scheduled break starts", widget=forms.TimeInput(attrs={"type": "time", "step": 1}))
+    break_end_time = forms.TimeField(label="Scheduled break ends", widget=forms.TimeInput(attrs={"type": "time", "step": 1}))
+    end_time = forms.TimeField(label="Scheduled end", widget=forms.TimeInput(attrs={"type": "time", "step": 1}))
+    reason = forms.CharField(max_length=500, widget=forms.Textarea(attrs={"rows": 3}))
 
 
 class EmployeeScheduleForm(AttendanceModelForm):
@@ -303,6 +316,11 @@ class EmployeeScheduleForm(AttendanceModelForm):
         queryset=Office.objects.none(),
         label="Office / Branch",
         help_text="Choose the office first: only its employees and shifts can then be selected.",
+    )
+    refresh_shift_timing = forms.BooleanField(
+        required=False,
+        label="Use the current Shift timing for this schedule",
+        help_text="Replaces the saved schedule times with the selected Shift's current times.",
     )
 
     class Meta:
@@ -437,6 +455,7 @@ class EmployeeScheduleForm(AttendanceModelForm):
         self.fields["work_date"].help_text = "The scheduled times below are built from the shift for this date."
         self.holiday_notice = []
         self.historical_notes = []
+        self.shift_timing_out_of_sync = False
         if editing:
             if self.instance.employee_assignment_id not in valid_assignment_ids:
                 self.historical_notes.append(
@@ -449,6 +468,38 @@ class EmployeeScheduleForm(AttendanceModelForm):
                     "The saved shift is inactive. It stays selected so no information is lost; you can only "
                     "switch to an active shift of the same office."
                 )
+            can_refresh = (
+                self.instance.status in EmployeeSchedule.LIVE_STATUSES
+                and self.instance.scheduled_start_at > timezone.now()
+                and self.instance.shift.is_active
+                and not hasattr(self.instance, "attendance_record")
+                and not self.instance.face_verification_logs.exists()
+            )
+            if can_refresh:
+                try:
+                    current_snapshot = build_schedule_snapshot(self.instance.shift, self.instance.work_date)
+                except ShiftTimingError:
+                    pass
+                else:
+                    saved_values = (
+                        self.instance.scheduled_start_at,
+                        self.instance.scheduled_break_start_at,
+                        self.instance.scheduled_break_end_at,
+                        self.instance.scheduled_end_at,
+                        self.instance.grace_period_minutes,
+                        self.instance.early_checkin_window_minutes,
+                    )
+                    current_values = (
+                        current_snapshot.start,
+                        current_snapshot.break_start,
+                        current_snapshot.break_end,
+                        current_snapshot.end,
+                        current_snapshot.grace_minutes,
+                        current_snapshot.early_checkin_minutes,
+                    )
+                    self.shift_timing_out_of_sync = saved_values != current_values
+        if not self.shift_timing_out_of_sync:
+            self.fields.pop("refresh_shift_timing")
 
     @staticmethod
     def _assignment_label(assignment):
@@ -481,13 +532,27 @@ class EmployeeScheduleForm(AttendanceModelForm):
         if shift and shift_changed and not shift.has_break_times and "shift" not in self.errors:
             # A saved schedule on a legacy shift can still be edited (notes, status); only choosing it is blocked.
             self.add_error("shift", "This shift has no break times yet. Edit the shift first (four events are required).")
-        if self.instance.pk and hasattr(self.instance, "attendance_record") and self.changed_data:
-            frozen = {"employee_assignment", "shift", "work_date"} & set(self.changed_data)
-            if frozen:
-                raise forms.ValidationError(
-                    "This schedule already has attendance. Employee, shift and work date cannot be changed; "
-                    "cancel and re-create it through a correction instead."
-                )
+        if (
+            self.instance.pk
+            and self.instance.status == EmployeeSchedule.Status.CANCELLED
+            and cleaned.get("status") in EmployeeSchedule.LIVE_STATUSES
+        ):
+            self.add_error(
+                "status",
+                "Cancelled schedules cannot be restored by editing. Use employee reactivation or the authorized legacy recovery review.",
+            )
+        if (self.instance.pk and cleaned.get("status") == EmployeeSchedule.Status.CANCELLED
+                and self.instance.status != EmployeeSchedule.Status.CANCELLED
+                and (self.instance.scheduled_start_at <= timezone.now() or hasattr(self.instance, "attendance_record")
+                     or self.instance.face_verification_logs.exists())):
+            self.add_error("status", "A started schedule or a schedule with attendance evidence cannot be cancelled.")
+        frozen = {"employee_assignment", "shift", "work_date", "status"} & set(self.changed_data)
+        if self.instance.pk and frozen and (
+            hasattr(self.instance, "attendance_record") or self.instance.face_verification_logs.exists()
+        ):
+            raise forms.ValidationError(
+                "This schedule has attendance evidence. Employee, shift, work date and status cannot be changed."
+            )
         return cleaned
 
     def _post_clean(self):
@@ -498,8 +563,9 @@ class EmployeeScheduleForm(AttendanceModelForm):
                 self.instance._state.adding
                 or self.instance.shift_id != shift.pk
                 or self.instance.work_date != work_date
+                or self.cleaned_data.get("refresh_shift_timing", False)
             )
-            if changed:  # explicit reschedule re-freezes the times; plain edits keep the old snapshot
+            if changed:  # explicit reschedules use the current Shift; plain edits keep the saved snapshot
                 try:
                     self.instance.apply_snapshot(build_schedule_snapshot(shift, work_date))
                 except ShiftTimingError as exc:
@@ -554,6 +620,33 @@ class EmployeeScheduleForm(AttendanceModelForm):
         return super().save(commit=commit)
 
 
+class LegacyScheduleRecoveryForm(forms.Form):
+    target_status = forms.ChoiceField(
+        choices=(
+            (EmployeeSchedule.Status.PLANNED, "Draft"),
+            (EmployeeSchedule.Status.SCHEDULED, "Published"),
+        ),
+        widget=forms.RadioSelect,
+        label="Status to restore",
+    )
+    reason = forms.CharField(
+        min_length=10,
+        max_length=500,
+        widget=forms.Textarea(attrs={"rows": 3}),
+        label="Recovery reason",
+        help_text="Explain the evidence used to choose the status and why this one schedule should be restored.",
+    )
+
+
+class DeactivationScheduleRecoveryForm(forms.Form):
+    reason = forms.CharField(
+        min_length=10,
+        max_length=500,
+        widget=forms.Textarea(attrs={"rows": 3}),
+        label="Recovery reason",
+        help_text="Explain why this proven deactivation cancellation is eligible for recovery.",
+    )
+
 
 class HolidayForm(AttendanceModelForm):
     class Meta:
@@ -602,8 +695,8 @@ class AttendancePolicyForm(AttendanceModelForm):
     class Meta:
         model = AttendancePolicy
         fields = (
-            "office", "policy_name", "effective_from", "effective_until",
-            "require_liveness", "absent_after_minutes", "max_failed_attempts",
+            "office", "shift", "policy_name", "effective_from", "effective_until",
+            "closing_after_end_minutes", "require_liveness", "max_failed_attempts",
             "failed_attempt_lockout_minutes", "is_active",
         )
         labels = {
@@ -611,40 +704,50 @@ class AttendancePolicyForm(AttendanceModelForm):
             "policy_name": "Policy name",
             "effective_from": "Effective from",
             "effective_until": "Effective until (empty = open-ended)",
-            "require_liveness": "Liveness required (mandatory for face attendance)",
-            "absent_after_minutes": "Absent threshold after scheduled start (minutes)",
-            "max_failed_attempts": "Maximum failed attempts",
-            "failed_attempt_lockout_minutes": "Failed-attempt lockout (minutes)",
+            "require_liveness": "Liveness required (stored flag)",
+            "max_failed_attempts": "Maximum failed attempts (unused)",
+            "failed_attempt_lockout_minutes": "Failed-attempt lockout (minutes, unused)",
             "is_active": "Active",
         }
         help_texts = {
             "office": (
                 "An office-specific policy overrides the institution-wide one for that office. "
-                "Two active policies of the same scope cannot overlap in time."
+                "Active policies with the same office and shift scope cannot overlap."
             ),
-            "effective_from": "The policy is applied by the date an attendance event happens; past records keep the policy they started under.",
+            "effective_from": "Policies apply by schedule work date. Open attendance keeps its linked policy and uses its current closing minutes.",
             "require_liveness": (
                 "PAD is mandatory for face attendance and cannot be disabled; the stored flag "
                 "is retained for audit history only."
             ),
-            "max_failed_attempts": "Failed face attempts allowed before a temporary lockout (reserved for the lockout feature).",
-            "failed_attempt_lockout_minutes": "How long the lockout lasts (reserved for the lockout feature).",
+            "max_failed_attempts": "Stored value only. Attendance verification does not use it to limit retries.",
+            "failed_attempt_lockout_minutes": "Stored value only. Attendance verification does not apply a lockout based on it.",
         }
         widgets = {
+            "shift": OfficeAwareSelect,
             "effective_from": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
             "effective_until": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
         }
 
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
-        if user is None:
-            return
-        from core.permissions import organizational_offices
+        closing = self.fields["closing_after_end_minutes"]
+        closing.required = True
+        if (self.instance.pk and self.instance.closing_after_end_minutes is None
+                and self.instance.closing_mode == AttendancePolicy.ClosingMode.END_OF_DAY):
+            closing.help_text = (
+                "This policy currently closes at local midnight. Enter the approved number "
+                "of minutes after scheduled end to replace that rule when you save."
+            )
+        if user is not None:
+            from core.permissions import organizational_offices
 
-        self.fields["office"].queryset = offices_for_user(user)
-        if organizational_offices(user) is not None:
-            self.fields["office"].required = True
-            self.fields["office"].initial = self.fields["office"].queryset.first()
+            self.fields["office"].queryset = offices_for_user(user)
+            self.fields["shift"].queryset = Shift.objects.filter(office__in=self.fields["office"].queryset)
+            if organizational_offices(user) is not None:
+                self.fields["office"].required = True
+                self.fields["office"].initial = self.fields["office"].queryset.first()
+        shift_field = self.fields["shift"]
+        shift_field.widget.office_map = dict(shift_field.queryset.values_list("pk", "office_id"))
 
 
 class AttendanceDeviceForm(AttendanceModelForm):
@@ -694,6 +797,8 @@ class HolidayFilterForm(forms.Form):
 
 
 class AttendanceReportFilterForm(forms.Form):
+    CHECKED_IN = "checked_in"
+
     start_date = forms.DateField(
         required=False,
         label="From",
@@ -723,7 +828,7 @@ class AttendanceReportFilterForm(forms.Form):
         widget=forms.Select(attrs={"class": "form-select"}),
     )
     status = forms.ChoiceField(
-        choices=(("", "All statuses"),) + tuple(AttendanceRecord.Status.choices),
+        choices=(("", "All statuses"), (CHECKED_IN, "Checked in")) + AttendanceRecord.REPORT_STATUS_CHOICES,
         required=False,
         widget=forms.Select(attrs={"class": "form-select"}),
     )

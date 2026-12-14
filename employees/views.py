@@ -20,6 +20,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
 from django.views.generic import CreateView, DetailView, ListView, UpdateView
 
+from employee_requests.workflow_lock import lock_workflow_writes
 from audittrail.models import AuditLog
 from audittrail.services import log_action
 from core.permissions import has_organizational_scope, is_employee_group_user, require_office_scoped_admin
@@ -40,6 +41,20 @@ from .services.deletion_files import queue_file_cleanup
 from .services.permanent_deletion import can_delete_employee, deletion_preview, execute_plan
 
 logger = logging.getLogger(__name__)
+
+
+def add_validation_errors_to_form(form, error, *, field_aliases=None):
+    aliases = field_aliases or {}
+    if not hasattr(error, "error_dict"):
+        form.add_error(None, error)
+        return
+    for field, errors in error.error_dict.items():
+        target = aliases.get(field, field)
+        for field_error in errors:
+            if target == "__all__" or target not in form.fields:
+                form.add_error(None, field_error)
+            else:
+                form.add_error(target, field_error)
 
 
 def build_id_card(employee, assignment=None):
@@ -222,6 +237,10 @@ class EmployeeListView(EmployeeAccessMixin, ListView):
                 self.request.user.is_superuser
                 and self.request.user.has_perm("employees.change_employee")
             ),
+            can_activate=(
+                self.request.user.is_superuser
+                and self.request.user.has_perm("employees.change_employee")
+            ),
         )
         context["table_rows"] = [
             {
@@ -230,6 +249,9 @@ class EmployeeListView(EmployeeAccessMixin, ListView):
                 if employee.current_assignments else None,
                 "deactivate_url": reverse(
                     "employees:employee-deactivate", args=[employee.pk]
+                ),
+                "activate_url": reverse(
+                    "employees:employee-activate", args=[employee.pk]
                 ),
             }
             for employee in context["employees"]
@@ -282,7 +304,13 @@ class EmployeeDetailView(EmployeeAccessMixin, DetailView):
                 and self.request.user.is_superuser
                 and self.request.user.has_perm("employees.change_employee")
             ),
+            can_activate=(
+                employee.employment_status == Employee.EmploymentStatus.INACTIVE
+                and self.request.user.is_superuser
+                and self.request.user.has_perm("employees.change_employee")
+            ),
             deactivate_url=reverse("employees:employee-deactivate", args=[employee.pk]),
+            activate_url=reverse("employees:employee-activate", args=[employee.pk]),
             face_templates=employee.face_templates.all(),
         )
         return context
@@ -337,46 +365,95 @@ class EmployeeFormContextMixin:
     def forms_valid(self, form, formset):
         is_create = self.object is None
         old_data = {}
-        if not is_create:
-            old_employee = Employee.objects.get(pk=self.object.pk)
-            old_data = {
-                "employee_id": old_employee.employee_id,
-                "full_name": old_employee.full_name,
-                "employment_status": old_employee.employment_status,
-                "contract_start_date": str(old_employee.contract_start_date) if old_employee.contract_start_date else None,
-                "contract_end_date": str(old_employee.contract_end_date) if old_employee.contract_end_date else None,
-                "automatic_schedule_enabled": old_employee.automatic_schedule_enabled,
-                "automatic_schedule_shift_id": old_employee.automatic_schedule_shift_id,
-            }
-        with transaction.atomic():
-            self.object = form.save()
-            if formset is not None:
-                formset.instance = self.object
-                formset.save()
+        try:
+            with transaction.atomic():
+                lock_workflow_writes()
+                if not is_create:
+                    old_employee = Employee.objects.select_for_update().get(pk=self.object.pk)
+                    old_data = {
+                        "employee_id": old_employee.employee_id,
+                        "full_name": old_employee.full_name,
+                        "employment_status": old_employee.employment_status,
+                        "contract_start_date": str(old_employee.contract_start_date) if old_employee.contract_start_date else None,
+                        "contract_end_date": str(old_employee.contract_end_date) if old_employee.contract_end_date else None,
+                        "automatic_schedule_enabled": old_employee.automatic_schedule_enabled,
+                        "automatic_schedule_shift_id": old_employee.automatic_schedule_shift_id,
+                    }
+                self.object = form.save()
+                for transition in form.assignment_transition_audit:
+                    old_assignment = transition["closed"]
+                    new_assignment = transition["created"]
+                    if old_assignment is not None:
+                        log_action(
+                            actor_user=self.request.user,
+                            office=old_assignment.position.office,
+                            action=AuditLog.Action.UPDATE,
+                            entity_type="EmployeeAssignment",
+                            object_id=old_assignment.pk,
+                            before_data=transition["before"],
+                            after_data={
+                                **transition["before"],
+                                "end_date": str(old_assignment.end_date),
+                            },
+                            reason=f"Primary assignment explicitly closed for placement effective {new_assignment.start_date}.",
+                            ip_address=self.request.META.get("REMOTE_ADDR"),
+                        )
+                    log_action(
+                        actor_user=self.request.user,
+                        office=new_assignment.position.office,
+                        action=AuditLog.Action.CREATE,
+                        entity_type="EmployeeAssignment",
+                        object_id=new_assignment.pk,
+                        after_data={
+                            "employee_id": new_assignment.employee_id,
+                            "position_id": new_assignment.position_id,
+                            "assignment_type": new_assignment.assignment_type,
+                            "start_date": str(new_assignment.start_date),
+                            "end_date": str(new_assignment.end_date) if new_assignment.end_date else None,
+                            "is_primary": new_assignment.is_primary,
+                        },
+                        ip_address=self.request.META.get("REMOTE_ADDR"),
+                    )
+                if formset is not None:
+                    formset.instance = self.object
+                    formset.save()
+                assignment = (
+                    self.object.assignments.filter(is_primary=True, start_date__lte=timezone.localdate())
+                    .filter(Q(end_date__isnull=True) | Q(end_date__gte=timezone.localdate()))
+                    .select_related("position__office")
+                )
+                assignments = list(assignment[:2])
+                office = assignments[0].position.office if len(assignments) == 1 else None
+                new_data = {
+                    "employee_id": self.object.employee_id,
+                    "full_name": self.object.full_name,
+                    "employment_status": self.object.employment_status,
+                    "contract_start_date": str(self.object.contract_start_date) if self.object.contract_start_date else None,
+                    "contract_end_date": str(self.object.contract_end_date) if self.object.contract_end_date else None,
+                    "automatic_schedule_enabled": self.object.automatic_schedule_enabled,
+                    "automatic_schedule_shift_id": self.object.automatic_schedule_shift_id,
+                }
+                log_action(
+                    actor_user=self.request.user,
+                    office=office,
+                    action=AuditLog.Action.CREATE if is_create else AuditLog.Action.UPDATE,
+                    entity_type="Employee",
+                    object_id=self.object.pk,
+                    before_data=old_data,
+                    after_data=new_data,
+                    ip_address=self.request.META.get("REMOTE_ADDR"),
+                )
+        except ValidationError as exc:
+            add_validation_errors_to_form(
+                form, exc, field_aliases={"start_date": "assignment_start_date"}
+            )
+            return self.forms_invalid(form, formset)
         messages.success(self.request, "Employee record saved successfully.")
-        assignment = self.object.assignments.select_related("position__office").order_by("-start_date").first()
-        office = assignment.position.office if assignment else None
-        new_data = {
-            "employee_id": self.object.employee_id,
-            "full_name": self.object.full_name,
-            "employment_status": self.object.employment_status,
-            "contract_start_date": str(self.object.contract_start_date) if self.object.contract_start_date else None,
-            "contract_end_date": str(self.object.contract_end_date) if self.object.contract_end_date else None,
-            "automatic_schedule_enabled": self.object.automatic_schedule_enabled,
-            "automatic_schedule_shift_id": self.object.automatic_schedule_shift_id,
-        }
-        log_action(
-            actor_user=self.request.user,
-            office=office,
-            action=AuditLog.Action.CREATE if is_create else AuditLog.Action.UPDATE,
-            entity_type="Employee",
-            object_id=self.object.pk,
-            before_data=old_data,
-            after_data=new_data,
-            ip_address=self.request.META.get("REMOTE_ADDR"),
-        )
         self._report_scheduling(form)
         return HttpResponseRedirect(self.get_success_url())
+
+    def forms_invalid(self, form, formset):
+        return self.render_to_response(self.get_context_data(form=form, cert_formset=formset))
 
     def _report_scheduling(self, form):
         result = getattr(form, "scheduling_result", None)
@@ -387,25 +464,33 @@ class EmployeeFormContextMixin:
                 self.request,
                 "Automatic scheduling is pending: " + result.pending_reason,
             )
-        if result.created_count:
-            messages.success(
-                self.request,
-                f"Automatic scheduling created {result.created_count} schedule(s) "
-                f"({result.skipped_existing_count} already present, {result.conflict_count} conflicts).",
-            )
-        elif result.eligible:
+        if any((
+            result.created_count, result.restored_count, result.skipped_count,
+            result.skipped_existing_count, result.conflict_count,
+        )):
+            retained = getattr(result, "retained_cancelled_count", 0)
+            skipped_other = max(result.skipped_count - retained, 0)
             messages.info(
                 self.request,
-                "Automatic scheduling found nothing new to create "
-                f"({result.skipped_existing_count} already present, {result.conflict_count} conflicts).",
+                f"Schedule reconciliation: {result.restored_count} restored, "
+                f"{retained} retained cancelled, {result.created_count} generated, "
+                f"{skipped_other} skipped/already present, {result.conflict_count} conflicts.",
             )
         if result.cancelled_count:
             messages.info(
                 self.request,
                 f"Automatic scheduling cancelled {result.cancelled_count} future schedule(s).",
             )
-        for blocker in result.blocking_conflicts:
+        for reason, count in getattr(result, "retained_cancelled_reasons", {}).items():
+            messages.warning(self.request, f"{count} cancelled schedule(s) retained: {reason}")
+        blockers = [
+            item for item in result.blocking_conflicts
+            if not item.startswith("Schedule #")
+        ]
+        for blocker in blockers[:5]:
             messages.error(self.request, blocker)
+        if len(blockers) > 5:
+            messages.error(self.request, f"{len(blockers) - 5} additional schedule conflict(s) need review.")
 
     def get_context_data(self, **kwargs):
         formset = kwargs.pop("cert_formset", None)
@@ -598,7 +683,11 @@ class EmployeeDeactivateView(EmployeeAccessMixin, View):
                 "page_title": "Deactivate employee",
                 "prompt": "Deactivate this employee account record while preserving its employment history:",
                 "object_label": str(employee),
-                "warning": "This action prevents the employee from being treated as active; historical assignments, attendance, requests and biometrics are retained.",
+                "warning": (
+                    "Only future, unworked schedules on a uniquely resolved current primary assignment may be cancelled. "
+                    "Schedules with attendance evidence, HR requests, another cancellation cause, or a started time are preserved. "
+                    "Historical assignments, attendance, requests and biometrics are retained."
+                ),
                 "confirm_label": "Deactivate employee",
                 "back_url": reverse("employees:employee-detail", args=[employee.pk]),
             },
@@ -606,37 +695,96 @@ class EmployeeDeactivateView(EmployeeAccessMixin, View):
 
     def post(self, request, *args, **kwargs):
         employee = self.get_object()
-        if employee.employment_status != Employee.EmploymentStatus.ACTIVE:
-            messages.error(request, "Only an active employee can be deactivated.")
-            return redirect("employees:employee-detail", pk=employee.pk)
-        assignment = employee.assignments.select_related("position__office").order_by(
-            "-start_date"
-        ).first()
-        office = assignment.position.office if assignment else None
-        with transaction.atomic():
-            log_action(
-                actor_user=request.user,
-                office=office,
-                action=AuditLog.Action.UPDATE,
-                entity_type="Employee",
-                object_id=employee.pk,
-                before_data={"employment_status": employee.employment_status},
-                after_data={"employment_status": Employee.EmploymentStatus.INACTIVE},
-                reason="Employee deactivated; historical record retained.",
-                ip_address=request.META.get("REMOTE_ADDR"),
-            )
-            employee.employment_status = Employee.EmploymentStatus.INACTIVE
-            employee.save(update_fields=["employment_status", "updated_at"])
-            from .services.contract_scheduling import snapshot_employee_state, synchronize_employee
+        try:
+            with transaction.atomic():
+                lock_workflow_writes()
+                from .services.lifecycle import deactivate_employee
 
-            previous_state = snapshot_employee_state(employee)
-            previous_state["employment_status"] = Employee.EmploymentStatus.ACTIVE
-            synchronize_employee(
-                employee,
-                actor_user=request.user,
-                previous=previous_state,
-            )
-        messages.success(request, f'"{employee}" was deactivated. Its history was retained.')
+                employee, result = deactivate_employee(
+                    employee.pk, actor_user=request.user, ip_address=request.META.get("REMOTE_ADDR"),
+                )
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            return redirect("employees:employee-detail", pk=employee.pk)
+        messages.success(
+            request,
+            f'"{employee}" was deactivated. {result.cancelled_count} future schedule(s) cancelled; '
+            f'{result.skipped_count} protected schedule(s) left unchanged.',
+        )
+        for conflict in result.blocking_conflicts:
+            messages.warning(request, conflict)
+        return redirect("employees:employee-detail", pk=employee.pk)
+
+    def get_success_url(self):
+        return reverse("employees:employee-detail", args=[self.object.pk])
+
+
+class EmployeeActivateView(EmployeeAccessMixin, View):
+    permission_required = "employees.change_employee"
+
+    def dispatch(self, request, *args, **kwargs):
+        if request.user.is_authenticated:
+            require_office_scoped_admin(request.user)
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_object(self):
+        return get_object_or_404(Employee, pk=self.kwargs["pk"])
+
+    def get(self, request, *args, **kwargs):
+        employee = self.get_object()
+        if employee.employment_status != Employee.EmploymentStatus.INACTIVE:
+            messages.error(request, "Only an inactive employee can be activated.")
+            return redirect("employees:employee-detail", pk=employee.pk)
+        return render(
+            request,
+            "core/action_confirm.html",
+            {
+                "page_title": "Activate employee",
+                "prompt": "Reactivate this employee using the one valid primary assignment effective today:",
+                "object_label": str(employee),
+                "warning": (
+                    "Only schedules cancelled by a recorded deactivation on this same assignment can be restored. "
+                    "Drafts remain drafts. Elapsed schedules, attendance evidence, holiday cancellations, "
+                    "processed requests, and schedules from a former branch are not restored."
+                ),
+                "confirm_label": "Activate employee",
+                "back_url": reverse("employees:employee-detail", args=[employee.pk]),
+            },
+        )
+
+    def post(self, request, *args, **kwargs):
+        employee = self.get_object()
+        try:
+            with transaction.atomic():
+                lock_workflow_writes()
+                from .services.lifecycle import activate_employee
+
+                employee, result = activate_employee(
+                    employee.pk, actor_user=request.user, ip_address=request.META.get("REMOTE_ADDR"),
+                )
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            return redirect("employees:employee-detail", pk=employee.pk)
+        messages.success(
+            request,
+            f'"{employee}" was activated. {result.restored_count} schedule(s) restored, '
+            f'{result.retained_cancelled_count} left cancelled, '
+            f'{result.created_count} new schedule(s) generated, '
+            f'{max(result.skipped_count - result.retained_cancelled_count, 0)} skipped/already present, '
+            f'and {result.conflict_count} conflict(s).',
+        )
+        for reason, count in result.retained_cancelled_reasons.items():
+            messages.warning(request, f"{count} cancelled schedule(s) retained: {reason}")
+        blockers = [
+            item for item in result.blocking_conflicts
+            if not item.startswith("Schedule #")
+        ]
+        for conflict in blockers[:5]:
+            messages.warning(request, conflict)
+        if len(blockers) > 5:
+            messages.warning(request, f"{len(blockers) - 5} additional schedule conflict(s) need review.")
+        for reason in result.pending_reasons:
+            messages.warning(request, reason)
         return redirect("employees:employee-detail", pk=employee.pk)
 
     def get_success_url(self):
@@ -664,6 +812,7 @@ class EmployeePermanentDeleteView(View):
     def post(self, request, pk):
         try:
             with transaction.atomic():
+                lock_workflow_writes()
                 employee = get_object_or_404(Employee.objects.select_for_update(), pk=pk)
                 preview = deletion_preview(employee, request.user, lock=True)
                 if not constant_time_compare(request.POST.get("preview_token", ""), preview["token"]):
@@ -825,6 +974,30 @@ class AssignmentFormContextMixin:
         kwargs = super().get_form_kwargs()
         kwargs["user"] = self.request.user
         return kwargs
+
+    def get_initial(self):
+        initial = super().get_initial()
+        employee_id = self.request.GET.get("employee", "")
+        if employee_id.isdecimal():
+            from core.permissions import effective_primary_assignments, scope_employees
+
+            employee = scope_employees(
+                self.request.user, Employee.objects.filter(pk=int(employee_id))
+            ).first()
+            if employee is not None:
+                initial["employee"] = employee.pk
+                assignments = effective_primary_assignments().filter(
+                    employee=employee,
+                ).select_related("position__office", "position__department")
+                if len(assignments) == 1:
+                    placement = assignments[0].position
+                    initial.update(
+                        office=placement.office_id,
+                        department=placement.department_id or "",
+                        position=placement.pk,
+                    )
+        return initial
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context.update(
@@ -841,73 +1014,88 @@ class AssignmentFormContextMixin:
 
     def form_valid(self, form):
         is_create = self.object is None
-        old_data = {}
-        if not is_create and self.object.pk:
-            old_assignment = EmployeeAssignment.objects.get(pk=self.object.pk)
-            old_data = {
-                "employee_id": old_assignment.employee_id,
-                "position_id": old_assignment.position_id,
-                "assignment_type": old_assignment.assignment_type,
-                "start_date": str(old_assignment.start_date),
-                "end_date": str(old_assignment.end_date) if old_assignment.end_date else None,
-                "is_primary": old_assignment.is_primary,
-            }
         if not form.instance.assigned_by_id:
             form.instance.assigned_by = self.request.user
-        previous_state = None
-        if self.object is not None and self.object.pk:
-            from .services.contract_scheduling import snapshot_employee_state
-            previous_state = snapshot_employee_state(self.object.employee)
-        messages.success(self.request, "Employee assignment saved.")
-        response = super().form_valid(form)
-        new_assignment = self.object
-        new_data = {
-            "employee_id": new_assignment.employee_id,
-            "position_id": new_assignment.position_id,
-            "assignment_type": new_assignment.assignment_type,
-            "start_date": str(new_assignment.start_date),
-            "end_date": str(new_assignment.end_date) if new_assignment.end_date else None,
-            "is_primary": new_assignment.is_primary,
-        }
-        office = new_assignment.position.office
-        log_action(
-            actor_user=self.request.user,
-            office=office,
-            action=AuditLog.Action.CREATE if is_create else AuditLog.Action.UPDATE,
-            entity_type="EmployeeAssignment",
-            object_id=new_assignment.pk,
-            before_data=old_data,
-            after_data=new_data,
-            ip_address=self.request.META.get("REMOTE_ADDR"),
-        )
-        self._synchronize_contract_schedules(previous_state)
-        return response
-
-    def _synchronize_contract_schedules(self, previous_state):
-        assignment = self.object
-        if assignment is None or not getattr(assignment, "employee_id", None):
-            return
-        from .services.contract_scheduling import synchronize_employee
-
         try:
-            result = synchronize_employee(assignment.employee, actor_user=self.request.user, previous=previous_state)
-        except Exception:
-            logger.exception("Contract scheduling failed for assignment %s", getattr(assignment, "pk", None))
-            return
-        if result is None:
-            return
-        if result.pending_reasons and not result.created_count:
-            messages.warning(self.request, "Automatic scheduling is pending: " + result.pending_reason)
-        elif result.created_count:
-            messages.success(
+            with transaction.atomic():
+                from .services.lifecycle import save_employee_assignment
+
+                assignment, result, closed_assignments, old_data = save_employee_assignment(
+                    form.save(commit=False),
+                    transition_assignment_ids=form.primary_transition_assignment_ids,
+                    actor_user=self.request.user,
+                )
+                self.object = assignment
+                new_data = {
+                    "employee_id": assignment.employee_id,
+                    "position_id": assignment.position_id,
+                    "assignment_type": assignment.assignment_type,
+                    "start_date": str(assignment.start_date),
+                    "end_date": str(assignment.end_date) if assignment.end_date else None,
+                    "is_primary": assignment.is_primary,
+                }
+                for closed in closed_assignments:
+                    old_assignment = closed["instance"]
+                    log_action(
+                        actor_user=self.request.user,
+                        office=old_assignment.position.office,
+                        action=AuditLog.Action.UPDATE,
+                        entity_type="EmployeeAssignment",
+                        object_id=old_assignment.pk,
+                        before_data=closed["before"],
+                        after_data={
+                            **closed["before"],
+                            "end_date": str(old_assignment.end_date),
+                        },
+                        reason=f"Primary assignment explicitly closed for transfer to assignment effective {assignment.start_date}.",
+                        ip_address=self.request.META.get("REMOTE_ADDR"),
+                    )
+                log_action(
+                    actor_user=self.request.user,
+                    office=assignment.position.office,
+                    action=AuditLog.Action.CREATE if is_create else AuditLog.Action.UPDATE,
+                    entity_type="EmployeeAssignment",
+                    object_id=assignment.pk,
+                    before_data=old_data,
+                    after_data=new_data,
+                    ip_address=self.request.META.get("REMOTE_ADDR"),
+                )
+        except ValidationError as exc:
+            add_validation_errors_to_form(form, exc)
+            return self.render_to_response(self.get_context_data(form=form))
+
+        messages.success(self.request, "Employee assignment saved.")
+        if self.object.employee.employment_status != Employee.EmploymentStatus.ACTIVE:
+            messages.info(
                 self.request,
-                f"Automatic scheduling created {result.created_count} schedule(s) "
-                f"({result.skipped_existing_count} already present, {result.conflict_count} conflicts).",
+                "The employee remains inactive. No account was activated and no operational schedule was published.",
+            )
+        else:
+            self._report_assignment_scheduling(result)
+        return HttpResponseRedirect(self.get_success_url())
+
+    def _report_assignment_scheduling(self, result):
+        if result.pending_reasons:
+            messages.warning(self.request, "Automatic scheduling is pending: " + result.pending_reason)
+        if any((result.created_count, result.skipped_count, result.conflict_count)):
+            messages.info(
+                self.request,
+                f"Schedule reconciliation: {result.created_count} generated, "
+                f"{result.skipped_count} skipped/already present, "
+                f"{result.conflict_count} conflicts.",
             )
         if result.cancelled_count:
-            messages.info(self.request, f"Automatic scheduling cancelled {result.cancelled_count} future schedule(s).")
-        for blocker in result.blocking_conflicts:
+            messages.info(
+                self.request,
+                f"Automatic scheduling cancelled {result.cancelled_count} future schedule(s).",
+            )
+        for blocker in result.blocking_conflicts[:5]:
             messages.error(self.request, blocker)
+        if len(result.blocking_conflicts) > 5:
+            messages.error(
+                self.request,
+                f"{len(result.blocking_conflicts) - 5} additional schedule conflict(s) need review.",
+            )
 
 
 class AssignmentCreateView(EmployeeAccessMixin, AssignmentFormContextMixin, CreateView):

@@ -144,12 +144,13 @@ class WorkSchedulePageTests(TestCase):
         self.assertFalse(EmployeeSchedule.objects.exists())
 
     def test_scheduled_shift_can_be_cancelled_with_post(self):
+        work_date = timezone.localdate() + timedelta(days=2)
         schedule = EmployeeSchedule.objects.create(
             employee_assignment=self.assignment,
             shift=self.shift,
-            work_date=date(2025, 4, 1),
-            scheduled_start_at=timezone.make_aware(datetime(2025, 4, 1, 9)),
-            scheduled_end_at=timezone.make_aware(datetime(2025, 4, 1, 17)),
+            work_date=work_date,
+            scheduled_start_at=timezone.make_aware(datetime.combine(work_date, time(9))),
+            scheduled_end_at=timezone.make_aware(datetime.combine(work_date, time(17))),
         )
         cancel_url = reverse(
             "attendance:schedule-cancel", kwargs={"pk": schedule.pk}

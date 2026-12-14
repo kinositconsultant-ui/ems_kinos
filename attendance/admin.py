@@ -1,5 +1,6 @@
 from django.contrib import admin
 from django.db.models.functions import Coalesce
+from django.shortcuts import redirect
 
 from core.permissions import is_it_admin_user
 from .models import (
@@ -7,7 +8,8 @@ from .models import (
     FaceVerificationLog, AttendancePolicy, AttendanceRecord,
     AttendanceEvent, Holiday,
 )
-from .views import _scope_verification_history
+from .forms import AttendancePolicyForm
+from .views import _scope_verification_history, attendance_write_error, scope_attendance_registry, scope_schedules
 
 
 @admin.register(Shift)
@@ -19,6 +21,15 @@ class ShiftAdmin(admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None):
         return False
 
+    def get_queryset(self, request):
+        return scope_attendance_registry(request.user, super().get_queryset(request), include_shared=False)
+
+    def add_view(self, request, form_url="", extra_context=None):
+        return redirect("attendance:shift-create")
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        return redirect("attendance:shift-update", pk=object_id)
+
 
 @admin.register(EmployeeSchedule)
 class EmployeeScheduleAdmin(admin.ModelAdmin):
@@ -29,6 +40,15 @@ class EmployeeScheduleAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+    def get_queryset(self, request):
+        return scope_schedules(request.user, super().get_queryset(request))
+
+    def add_view(self, request, form_url="", extra_context=None):
+        return redirect("attendance:schedule-create")
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        return redirect("attendance:schedule-detail", pk=object_id)
 
 
 @admin.register(AttendanceDevice)
@@ -107,8 +127,27 @@ class FaceVerificationLogAdmin(admin.ModelAdmin):
 
 @admin.register(AttendancePolicy)
 class AttendancePolicyAdmin(admin.ModelAdmin):
-    list_display = ("policy_name", "office", "effective_from", "effective_until", "require_liveness", "is_active")
+    form = AttendancePolicyForm
+    list_display = ("policy_name", "office", "shift", "closing_rule", "effective_from", "effective_until", "require_liveness", "is_active")
     list_filter = ("office", "require_liveness", "is_active")
+
+    def get_queryset(self, request):
+        return scope_attendance_registry(request.user, super().get_queryset(request)).select_related("office", "shift")
+
+    def get_form(self, request, obj=None, **kwargs):
+        form_class = super().get_form(request, obj, **kwargs)
+
+        class ScopedPolicyForm(form_class):
+            def __init__(self, *args, **form_kwargs):
+                super().__init__(*args, user=request.user, **form_kwargs)
+
+        return ScopedPolicyForm
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not attendance_write_error(request.user, self.model)
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and not attendance_write_error(request.user, self.model)
 
     def has_delete_permission(self, request, obj=None):
         return False

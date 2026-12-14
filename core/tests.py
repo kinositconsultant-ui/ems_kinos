@@ -40,33 +40,17 @@ class DashboardViewTests(TestCase):
         response = self.client.get('/')
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Rezumu jerál operasionál")
-        self.assertContains(response, 'Employee Management System')
+        self.assertContains(response, "Employee Attendance Dashboard")
+        self.assertContains(response, '<main class="nd-page" aria-label="Operational dashboard">')
         self.assertContains(response, 'adminlte/dist/css/adminlte.min.css')
-        self.assertContains(response, 'Seidauk iha atividade atu hatudu')
-        self.assertContains(response, 'Tardi ohin')
-        self.assertContains(response, 'La prezente')
-        self.assertNotContains(response, 'Exesaun')
-        self.assertContains(response, 'overflow-y: auto')
-
-        menu_items = (
-            'Dashboard',
-            'Institution &amp; Offices', 'Institution Profile', 'Offices &amp; Branches',
-            'Departments', 'Positions &amp; Structure',
-            'Employee Management', 'Employee List',
-            'Face Recognition', 'Face Enrollment', 'Verification History',
-            'Attendance Management', 'Today&#x27;s Attendance', 'Attendance History',
-            'Exceptions &amp; Review', 'Attendance Events',
-            'Work Schedule', 'Shifts', 'Employee Schedules', 'Holidays', 'Attendance Policies',
-            'Requests &amp; Approvals', 'My Requests', 'Approval Inbox', 'All Requests',
-            'Leave Types',
-            'Reports', 'Daily Reports', 'Monthly Reports', 'Office Reports', 'Employee Reports',
-            'Attendance Devices', 'Registered Devices', 'Device Status',
-            'Users &amp; Access', 'User Accounts', 'Groups &amp; Permissions',
-            'Notifications', 'All Notifications', 'Unread', 'Audit Logs',
-        )
-        for item in menu_items:
-            self.assertContains(response, item)
+        self.assertContains(response, 'aria-label="Reporting period"')
+        self.assertContains(response, 'No attendance records match the selected period and authorized scope.')
+        self.assertContains(response, "Attendance trend")
+        cards = {card["title"]: card for card in response.context["kpi_cards"]}
+        for label in ("Present", "Late", "Early Departure", "Incomplete", "Absent"):
+            with self.subTest(label=label):
+                self.assertEqual(cards[label]["value"], 0)
+                self.assertContains(response, label)
 
     def test_dashboard_present_today_with_no_records(self):
         """Test that dashboard works with empty database - no FieldError."""
@@ -84,160 +68,35 @@ class DashboardViewTests(TestCase):
         # present_today should be 0 when there are no attendance records
 
     def test_dashboard_with_attendance_records(self):
-        """Test dashboard metric calculations with actual attendance records."""
-        from django.utils import timezone
-        from attendance.models import AttendanceRecord, EmployeeSchedule, Shift
-        from employees.models import Employee, EmployeeAssignment as EmployeeAssignmentModel
+        from attendance.models import AttendanceRecord
+        from attendance.test_work_schedules import ScheduleFixture, WORK_DATE, at
 
-        # Create a superuser and employee
-        user = get_user_model().objects.create_superuser(
-            username="testuser",
-            email="test@example.com",
-            password="test-password",
-        )
-        employee = Employee.objects.create(
-            employee_id="E001",
-            full_name="Test Employee",
-            employment_status=Employee.EmploymentStatus.ACTIVE,
-        )
-
-        from organization.models import Office, Position
-        office, _ = Office.objects.get_or_create(
-            office_name="Dili",
-            defaults={"office_code": "DILI"},
-        )
-        position, _ = Position.objects.get_or_create(
-            office=office,
-            position_code="TEST_EMPLOYEE",
-            defaults={"position_title": "Test Employee"},
-        )
-
-        # Create an assignment for the employee
-        assignment = EmployeeAssignmentModel.objects.create(
-            employee=employee,
-            position=position,
-            start_date=timezone.localdate() - timedelta(days=30),
-            end_date=timezone.localdate() + timedelta(days=30),
-        )
-
-        # Create a shift
-        shift, _ = Shift.objects.get_or_create(
-            shift_code="MORNING",
-            name="Morning Shift",
-            office=office,
-            start_time="08:00",
-            end_time="17:00",
-        )
-
-        # Create an employee schedule
-        schedule = EmployeeSchedule.objects.create(
-            employee_assignment=assignment,
-            shift=shift,
-            work_date=timezone.localdate(),
-            status=EmployeeSchedule.Status.SCHEDULED,
-        )
-
-        # Create attendance records with check-ins today
-        from datetime import time
-        today = timezone.localdate()
-
-        # Employee checked in at 07:30 (before 8 AM - on time)
-        AttendanceRecord.objects.create(
-            schedule=schedule,
-            first_check_in_at=timezone.make_aware(
-                timezone.datetime.combine(today, time(7, 30))
-            ),
-            last_check_out_at=timezone.make_aware(
-                timezone.datetime.combine(today, time(17, 0))
-            ),
-            status=AttendanceRecord.Status.PRESENT,
-        )
-
-        # Employee checked in at 09:00 (after 8 AM - late)
-        AttendanceRecord.objects.create(
-            schedule=schedule,
-            first_check_in_at=timezone.make_aware(
-                timezone.datetime.combine(today, time(9, 0))
-            ),
-            last_check_out_at=None,
-            status=AttendanceRecord.Status.LATE,
-        )
-
-        # Employee 2 checked in at 08:30 (after 8 AM - late)
-        employee2 = Employee.objects.create(
-            employee_id="E002",
-            full_name="Test Employee 2",
-            employment_status=Employee.EmploymentStatus.ACTIVE,
-        )
-        assignment2 = EmployeeAssignmentModel.objects.create(
-            employee=employee2,
-            position=None,
-            start_date=timezone.localdate() - timedelta(days=30),
-            end_date=timezone.localdate() + timedelta(days=30),
-        )
-        schedule2 = EmployeeSchedule.objects.create(
-            employee_assignment=assignment2,
-            shift=shift,
-            work_date=timezone.localdate(),
-            status=EmployeeSchedule.Status.SCHEDULED,
-        )
-
-        AttendanceRecord.objects.create(
-            schedule=schedule2,
-            first_check_in_at=timezone.make_aware(
-                timezone.datetime.combine(today, time(8, 30))
-            ),
-            last_check_out_at=None,
-            status=AttendanceRecord.Status.LATE,
-        )
-
-        # Employee 3 checked in at 07:00 (on time)
-        employee3 = Employee.objects.create(
-            employee_id="E003",
-            full_name="Test Employee 3",
-            employment_status=Employee.EmploymentStatus.ACTIVE,
-        )
-        assignment3 = EmployeeAssignmentModel.objects.create(
-            employee=employee3,
-            position=None,
-            start_date=timezone.localdate() - timedelta(days=30),
-            end_date=timezone.localdate() + timedelta(days=30),
-        )
-        schedule3 = EmployeeSchedule.objects.create(
-            employee_assignment=assignment3,
-            shift=shift,
-            work_date=timezone.localdate(),
-            status=EmployeeSchedule.Status.SCHEDULED,
-        )
-
-        AttendanceRecord.objects.create(
-            schedule=schedule3,
-            first_check_in_at=timezone.make_aware(
-                timezone.datetime.combine(today, time(7, 0))
-            ),
-            last_check_out_at=timezone.make_aware(
-                timezone.datetime.combine(today, time(17, 0))
-            ),
-            status=AttendanceRecord.Status.PRESENT,
-        )
-
-        # Login and test
+        fixtures = ScheduleFixture()
+        fixtures.make_base()
+        user = get_user_model().objects.create_superuser(username="dashboard-metrics")
         self.client.force_login(user)
 
-        response = self.client.get('/')
+        cases = (
+            (AttendanceRecord.Status.PRESENT, at(WORK_DATE, 8, 30), at(WORK_DATE, 17), 0),
+            (AttendanceRecord.Status.INCOMPLETE, at(WORK_DATE, 8, 45), None, 5),
+            (AttendanceRecord.Status.ABSENT, None, None, 0),
+        )
+        for offset, (status, check_in, check_out, late) in enumerate(cases):
+            AttendanceRecord.objects.create(
+                schedule=fixtures.make_schedule(work_date=WORK_DATE + timedelta(days=offset)),
+                status=status, first_check_in_at=check_in, last_check_out_at=check_out, late_minutes=late,
+            )
 
+        response = self.client.get("/", {"period": "monthly", "year": WORK_DATE.year, "month": WORK_DATE.month})
         self.assertEqual(response.status_code, 200)
+        cards = {card["title"]: card for card in response.context["kpi_cards"]}
+        for label, count in (("Present", 2), ("Late", 1), ("Early Departure", 1), ("Incomplete", 1), ("Absent", 1)):
+            with self.subTest(label=label):
+                self.assertEqual(cards[label]["value"], count)
+                report = self.client.get(cards[label]["url"])
+                self.assertEqual(report.context["result_count"], count)
+        self.assertEqual(AttendanceRecord.objects.count(), 3)
 
-        from core.views import present_today, checked_in_today, checked_out_today, late_today
-
-        # present_today: distinct employees who checked in today = 3
-        self.assertGreaterEqual(present_today, 0)
-
-        # checked_in_today: count of records with check-in today = 3
-        self.assertGreaterEqual(checked_in_today, 0)
-
-        # late_today: records with check-in after 8AM = 2
-        self.assertGreaterEqual(late_today, 0)
 
 class EmployeeDashboardTests(TestCase):
     def setUp(self):
@@ -282,7 +141,7 @@ class EmployeeDashboardTests(TestCase):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         content = response.content.decode()
-        self.assertIn("Personal Employee Dashboard", content)
+        self.assertIn("My Profile", content)
         self.assertIn("DASH-001", content)
         self.assertIn("Dashboard Employee", content)
         self.assertNotIn("DASH-002", content)
@@ -304,7 +163,7 @@ class EmployeeDashboardTests(TestCase):
         self.assertEqual(response.status_code, 200)
         content = response.content.decode()
         self.assertIn("not linked to an employee profile", content)
-        self.assertNotIn("Rezumu jerál operasionál", content)
+        self.assertNotIn("Employee Attendance Dashboard", content)
 
     def test_employee_dashboard_my_requests_button_renders(self):
         """TEST 2: My Requests button is rendered when user has view permission."""
@@ -453,8 +312,7 @@ class EmployeeDashboardTests(TestCase):
         emp = Employee.objects.create(
             employee_id="DASH-INC", full_name="Incomplete Employee", hire_date="2024-01-01"
         )
-        emp.user = incomplete_employee
-        emp.save()
+        UserEmployeeLink.objects.create(user=incomplete_employee, employee=emp)
         self.client.force_login(incomplete_employee)
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
@@ -499,11 +357,11 @@ class EmployeeDashboardTests(TestCase):
         self.client.force_login(hr_user)
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("Rezumu jerál operasionál", response.content.decode())
+        self.assertIn("Employee Attendance Dashboard", response.content.decode())
 
         superuser = get_user_model().objects.create_superuser(username="dash-super", password="test-password")
         superuser.groups.add(self.employee_group)
         self.client.force_login(superuser)
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("Rezumu jerál operasionál", response.content.decode())
+        self.assertIn("Employee Attendance Dashboard", response.content.decode())

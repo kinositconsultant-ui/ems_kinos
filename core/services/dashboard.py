@@ -13,6 +13,8 @@ import calendar
 from datetime import date
 
 from django.conf import settings
+from attendance.services.workflow import attendance_indicator_filter
+
 from django.db.models import Count, Q
 from django.http import QueryDict
 from django.urls import NoReverseMatch, reverse
@@ -56,7 +58,8 @@ STATUS_META = [
 ]
 STATUS_COLORS = {k: c for k, _l, c in STATUS_META}
 STATUS_LABELS = {k: l for k, l, _c in STATUS_META}
-CHART_STATUS_KEYS = [k for k, _l, _c in STATUS_META]
+STATUS_COLORS[AttendanceRecord.EARLY_DEPARTURE] = "#9d5800"
+STATUS_LABELS[AttendanceRecord.EARLY_DEPARTURE] = "Early Departure"
 
 
 def _unavailable(role_label, reason, **extra):
@@ -339,10 +342,13 @@ def _distribution_widget(rows, total, title, subtitle):
 
 
 def _trend_widget(rec_qs, mode, start, end, period_label):
+    keys = (
+        AttendanceRecord.Status.PRESENT, AttendanceRecord.Status.LATE, AttendanceRecord.EARLY_DEPARTURE,
+        AttendanceRecord.Status.ABSENT, AttendanceRecord.Status.INCOMPLETE,
+    )
     if mode == "daily":
         buckets = [(start.strftime("%d %b"), start, end)]
         granularity = "daily (single day)"
-        keys = CHART_STATUS_KEYS
     elif mode == "monthly":
         buckets = []
         d = start
@@ -350,24 +356,25 @@ def _trend_widget(rec_qs, mode, start, end, period_label):
             buckets.append((d.strftime("%d %b"), d, d))
             d = date.fromordinal(d.toordinal() + 1)
         granularity = "daily"
-        keys = [AttendanceRecord.Status.PRESENT, AttendanceRecord.Status.LATE, AttendanceRecord.Status.ABSENT, AttendanceRecord.Status.INCOMPLETE]
     else:
         buckets = [(date(start.year, m, 1).strftime("%b"), date(start.year, m, 1), date(start.year, m, calendar.monthrange(start.year, m)[1])) for m in range(1, 13)]
         granularity = "monthly"
-        keys = [AttendanceRecord.Status.PRESENT, AttendanceRecord.Status.LATE, AttendanceRecord.Status.ABSENT, AttendanceRecord.Status.INCOMPLETE]
     series = {k: [0] * len(buckets) for k in keys}
-    for row in rec_qs.values("schedule__work_date", "status").annotate(n=Count("pk")):
-        status = row["status"]
-        if status not in series:
-            continue
+    record_totals = [0] * len(buckets)
+    for row in rec_qs.values("schedule__work_date").annotate(
+        record_total=Count("pk"),
+        **{f"indicator_{key}": Count("pk", filter=attendance_indicator_filter(key)) for key in keys},
+    ):
         wd = row["schedule__work_date"]
         for i, (_l, b0, b1) in enumerate(buckets):
             if b0 <= wd <= b1:
-                series[status][i] += int(row["n"])
+                record_totals[i] += row["record_total"]
+                for key in keys:
+                    series[key][i] += row[f"indicator_{key}"]
                 break
-    has_data = any(sum(series[k][i] for k in keys) for i in range(len(buckets)))
+    has_data = any(record_totals)
     title = "Attendance trend"
-    subtitle = f"{granularity} attendance records by status · {period_label}"
+    subtitle = f"{granularity} attendance indicators · {period_label}. Indicators can overlap."
     if mode == "daily":
         subtitle += " · hourly trend omitted (no verified hourly attendance snapshot source)"
     svg = None
@@ -416,8 +423,8 @@ def _trend_widget(rec_qs, mode, start, end, period_label):
     trows = []
     for i, (label, *_r) in enumerate(buckets):
         vals = [int(series[k][i]) for k in keys]
-        trows.append([label] + vals + [sum(vals)])
-    trows.append(["Total"] + [sum(int(v) for v in series[k]) for k in keys] + [sum(sum(int(v) for v in series[k]) for k in keys)])
+        trows.append([label] + vals + [record_totals[i]])
+    trows.append(["Total"] + [sum(series[k]) for k in keys] + [sum(record_totals)])
     return {"title": title, "subtitle": subtitle, "svg": svg, "table": _simple_table(headers, trows, caption="Attendance trend data"), "authorized": True, "empty": not has_data}
 
 
@@ -434,7 +441,14 @@ def _comparison_widget(rec_qs, scope, office_id, department_id):
         return None
     # Present = records with a valid Check In (first_check_in_at IS NOT NULL)
     present_filter = Q(first_check_in_at__isnull=False) & ~Q(status=AttendanceRecord.Status.ON_LEAVE)
-    rows = [r for r in rec_qs.values(group_field).annotate(total=Count("pk"), present=Count("pk", filter=present_filter), late=Count("pk", filter=Q(status=AttendanceRecord.Status.LATE)), absent=Count("pk", filter=Q(status=AttendanceRecord.Status.ABSENT)), incomplete=Count("pk", filter=Q(status=AttendanceRecord.Status.INCOMPLETE))).order_by("-total", group_field)[:12] if r.get(group_field)]
+    rows = [r for r in rec_qs.values(group_field).annotate(
+        total=Count("pk"),
+        present=Count("pk", filter=present_filter),
+        late=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.Status.LATE)),
+        early=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.EARLY_DEPARTURE)),
+        absent=Count("pk", filter=Q(status=AttendanceRecord.Status.ABSENT)),
+        incomplete=Count("pk", filter=Q(status=AttendanceRecord.Status.INCOMPLETE)),
+    ).order_by("-total", group_field)[:12] if r.get(group_field)]
     if not rows:
         return {"title": title, "subtitle": subtitle, "svg": None, "table": _simple_table([entity, "Records"], [["No records", 0]], caption=title), "authorized": True, "empty": True}
     labels = [r[group_field] or "—" for r in rows]
@@ -447,7 +461,7 @@ def _comparison_widget(rec_qs, scope, office_id, department_id):
         bw = (vals[i] / max_v) * (w - ml - mr)
         parts.append(f'<text x="{ml-10}" y="{y+15}" text-anchor="end" font-size="12" fill="#374151">{_svg_text(label[:26])}</text><rect x="{ml}" y="{y}" width="{max(bw,2):.1f}" height="24" rx="4" fill="#2563eb"><title>{_svg_text(label)}: {vals[i]} records (present {row["present"]}, late {row["late"]}, absent {row["absent"]}, incomplete {row["incomplete"]})</title></rect><text x="{ml+bw+8}" y="{y+16}" font-size="12" font-weight="700" fill="#2563eb">{vals[i]}</text>')
     parts.append('</svg>')
-    table = _simple_table([entity, "Records", "Present", "Late", "Absent", "Incomplete"], [[r[group_field] or "—", r["total"], r["present"], r["late"], r["absent"], r["incomplete"]] for r in rows], caption=title)
+    table = _simple_table([entity, "Records", "Present", "Late", "Early Departure", "Absent", "Incomplete"], [[r[group_field] or "—", r["total"], r["present"], r["late"], r["early"], r["absent"], r["incomplete"]] for r in rows], caption=title)
     return {"title": title, "subtitle": subtitle, "svg": mark_safe(''.join(parts)), "table": table, "authorized": True, "empty": False}
 
 
@@ -570,6 +584,9 @@ def build_dashboard_context(request):
         present_filter = Q(first_check_in_at__isnull=False) & ~Q(status=AttendanceRecord.Status.ON_LEAVE)
         counts = rec_qs.aggregate(
             present_checked_in=Count("id", filter=present_filter),
+            late_indicator=Count("id", filter=attendance_indicator_filter(AttendanceRecord.Status.LATE)),
+            early_indicator=Count("id", filter=attendance_indicator_filter(AttendanceRecord.EARLY_DEPARTURE)),
+            trip_indicator=Count("id", filter=attendance_indicator_filter(AttendanceRecord.BUSINESS_TRIP)),
             **{AttendanceRecord.Status.PRESENT: Count("id", filter=Q(status=AttendanceRecord.Status.PRESENT)),
                AttendanceRecord.Status.LATE: Count("id", filter=Q(status=AttendanceRecord.Status.LATE)),
                AttendanceRecord.Status.ABSENT: Count("id", filter=Q(status=AttendanceRecord.Status.ABSENT)),
@@ -584,14 +601,16 @@ def build_dashboard_context(request):
         def _status_report_url(status):
             return _safe_url("attendance:report-daily", {**report_params, "status": status})
         context["kpi_cards"].extend([
-            _kpi("Present", counts["present_checked_in"] or 0, unit="attendance records", icon="bi bi-check-circle-fill", color="green", url=_safe_url("attendance:report-daily", {**report_params, "present": "true"}), note="Checked in (Present, Late, or Incomplete)"),
-            _kpi("Late", counts[AttendanceRecord.Status.LATE] or 0, unit="attendance records", icon="bi bi-clock-history", color="amber", url=_status_report_url(AttendanceRecord.Status.LATE)),
+            _kpi("Present", counts["present_checked_in"] or 0, unit="attendance records", icon="bi bi-check-circle-fill", color="green", url=_safe_url("attendance:report-daily", {**report_params, "present": "true"}), note="Checked-in records can also count as Late, Early Departure, or Incomplete."),
+            _kpi("Late", counts["late_indicator"] or 0, unit="attendance records", icon="bi bi-clock-history", color="amber", url=_status_report_url(AttendanceRecord.Status.LATE)),
+            _kpi("Early Departure", counts["early_indicator"] or 0, unit="attendance records", icon="bi bi-clock", color="amber", url=_status_report_url(AttendanceRecord.EARLY_DEPARTURE)),
             _kpi("Absent", counts[AttendanceRecord.Status.ABSENT] or 0, unit="attendance records", icon="bi bi-x-circle-fill", color="red", url=_status_report_url(AttendanceRecord.Status.ABSENT), note="Recorded Absent status only; missing records not auto-counted"),
             _kpi("On leave", counts[AttendanceRecord.Status.ON_LEAVE] or 0, unit="attendance records", icon="bi bi-calendar-check", color="cyan", url=_status_report_url(AttendanceRecord.Status.ON_LEAVE)),
+            _kpi("Business Trip", counts["trip_indicator"] or 0, unit="attendance records", icon="bi bi-briefcase", color="blue", url=_status_report_url(AttendanceRecord.BUSINESS_TRIP)),
             _kpi("Incomplete", counts[AttendanceRecord.Status.INCOMPLETE] or 0, unit="attendance records", icon="bi bi-exclamation-circle-fill", color="cyan", url=_status_report_url(AttendanceRecord.Status.INCOMPLETE)),
         ])
         rows, total = _status_rows_from_counts(counts)
-        context["distribution_chart"] = _distribution_widget(rows, total, "Attendance status distribution", "Attendance-record status breakdown for the selected period and authorized scope.")
+        context["distribution_chart"] = _distribution_widget(rows, total, "Stored attendance status distribution", "One stored status per attendance record in the selected period and authorized scope.")
         context["trend_chart"] = _trend_widget(rec_qs, mode, start, end, period_label)
         context["comparison_chart"] = _comparison_widget(rec_qs, scope, selected_office_id, selected_department_id)
         context["employee_distribution_chart"] = _employee_distribution_widget(scope, today, selected_office_id, selected_department_id, can_employees)
@@ -609,7 +628,9 @@ def build_dashboard_context(request):
                 "employee_id": getattr(employee, "employee_id", "") or "—",
                 "employee_name": getattr(employee, "full_name", "") or "—",
                 "department": getattr(department_obj, "department_name", None) or "—",
-                "work_date": r.schedule.work_date, "status": r.attendance_status_label, "status_code": r.status, "url": detail_url,
+                "work_date": r.schedule.work_date, "status": r.completeness_label, "status_code": r.status, "url": detail_url,
+                "missing_event_details": r.missing_event_details,
+                "working_duration": r.work_duration_label,
             })
         context["recent_records"] = recent_rows
     else:

@@ -7,6 +7,7 @@ Exercises the real update view + real template (not form.as_p) across:
 - employee with existing attachment + assignment history
 """
 from datetime import date
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -20,6 +21,9 @@ User = get_user_model()
 
 class SharedEmployeeEditTests(TestCase):
     def setUp(self):
+        today = patch("django.utils.timezone.localdate", return_value=date(2025, 6, 1))
+        today.start()
+        self.addCleanup(today.stop)
         self.hq = Office.objects.create(office_code="HQ", office_name="HQ Dili")
         self.br = Office.objects.create(office_code="BR", office_name="Baucau Branch")
         self.d_hq = Department.objects.create(office=self.hq, department_code="HR", department_name="HR")

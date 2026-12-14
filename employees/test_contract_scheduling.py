@@ -3,9 +3,10 @@ from datetime import date, time, timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.contrib.auth.models import Group
+from django.contrib.auth.models import Group, Permission
 from django.core.management import call_command
 from django.test import TestCase
+from django.urls import reverse
 from django.utils import timezone
 
 from attendance.models import EmployeeSchedule, Holiday, Shift
@@ -421,12 +422,91 @@ class ContractHolidayReconciliationTests(BaseFixture, TestCase):
         self.assertIsNone(leave_cancelled.cancelled_by_holiday)
         self.assertEqual(manual_cancelled.status, EmployeeSchedule.Status.CANCELLED)
 
+    def test_global_holiday_sync_cancels_contract_schedules_in_all_offices(self):
+        from attendance.services.scheduling import sync_holiday_schedules
+
+        holiday_date = DILI_TODAY + timedelta(days=2)
+        schedule = EmployeeSchedule.objects.get(
+            employee_assignment=self.assignment,
+            work_date=holiday_date,
+            schedule_source=EmployeeSchedule.ScheduleSource.CONTRACT,
+        )
+        holiday = Holiday.objects.create(
+            name="Global Contract Holiday",
+            start_date=holiday_date,
+            end_date=holiday_date,
+            holiday_type=Holiday.HolidayType.NATIONAL,
+        )
+
+        with patch("attendance.services.scheduling.timezone.localdate", return_value=DILI_TODAY):
+            result = sync_holiday_schedules(holiday)
+
+        self.assertEqual(result.cancelled_count, 1)
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.status, EmployeeSchedule.Status.CANCELLED)
+        self.assertEqual(schedule.cancelled_by_holiday, holiday)
+
+    def test_overlapping_holidays_reconcile_contract_schedule_until_last_is_removed(self):
+        from attendance.services.scheduling import sync_holiday_schedules
+
+        holiday_date = DILI_TODAY + timedelta(days=2)
+        schedule = EmployeeSchedule.objects.get(
+            employee_assignment=self.assignment,
+            work_date=holiday_date,
+            schedule_source=EmployeeSchedule.ScheduleSource.CONTRACT,
+        )
+        first = Holiday.objects.create(
+            name="First Global Holiday",
+            start_date=holiday_date,
+            end_date=holiday_date,
+            holiday_type=Holiday.HolidayType.NATIONAL,
+        )
+        second = Holiday.objects.create(
+            name="Second Global Holiday",
+            start_date=holiday_date,
+            end_date=holiday_date,
+            holiday_type=Holiday.HolidayType.INSTITUTION,
+        )
+
+        def sync(holiday):
+            with patch("attendance.services.scheduling.timezone.localdate", return_value=DILI_TODAY):
+                return sync_holiday_schedules(holiday)
+
+        self.assertEqual(sync(first).cancelled_count, 1)
+        sync(second)
+        first.is_active = False
+        first.save(update_fields=["is_active"])
+        sync(first)
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.status, EmployeeSchedule.Status.CANCELLED)
+        self.assertEqual(schedule.cancelled_by_holiday, second)
+
+        second.is_active = False
+        second.save(update_fields=["is_active"])
+        self.assertEqual(sync(second).restored_count, 1)
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.status, EmployeeSchedule.Status.SCHEDULED)
+        self.assertIsNone(schedule.cancelled_by_holiday)
+
 
 class ContractAlertTests(BaseFixture, TestCase):
     def setUp(self):
+        localdate_patcher = patch("django.utils.timezone.localdate", return_value=DILI_TODAY)
+        localdate_patcher.start()
+        self.addCleanup(localdate_patcher.stop)
         self.make_base(contract_start=DILI_TODAY - timedelta(days=30), contract_end=DILI_TODAY + timedelta(days=5))
         self.employee_group = Group.objects.create(name="employees")
         self.staff_hr_group = Group.objects.create(name="Staff HR")
+        self.staff_hr_group.permissions.add(
+            Permission.objects.get(
+                content_type__app_label="employee_requests",
+                codename="view_notification",
+            ),
+            Permission.objects.get(
+                content_type__app_label="employees",
+                codename="view_employee",
+            ),
+        )
         self.other_hr_group = self.staff_hr_group
         # Staff HR linked to the same branch.
         self.hr_user = User.objects.create_user(username="hr1", password="x")
@@ -469,34 +549,52 @@ class ContractAlertTests(BaseFixture, TestCase):
 
     def test_recipients_are_branch_isolated(self):
         result = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
-        self.assertEqual(result.sent_count, 2)  # staff HR + employee-role account
+        self.assertEqual(result.sent_count, 1)
         self.assertEqual(result.already_sent_count, 0)
         recipients = set(
             ContractExpiryAlert.objects.filter(employee=self.employee).values_list("recipient_user_id", flat=True)
         )
-        self.assertEqual(recipients, {self.hr_user.pk, self.emp_user.pk})
+        self.assertEqual(recipients, {self.hr_user.pk})
         self.assertNotIn(self.other_hr.pk, recipients)
+        self.assertNotIn(self.emp_user.pk, recipients)
         self.assertNotIn(self.admin_sibling.pk, recipients)
 
     def test_dedup_is_persistent(self):
         send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
         second = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
         self.assertEqual(second.sent_count, 0)
-        self.assertEqual(second.already_sent_count, 2)
-        self.assertEqual(Notification.objects.filter(notification_type=Notification.NotificationType.GENERAL).count(), 2)
+        self.assertEqual(second.already_sent_count, 1)
+        self.assertEqual(Notification.objects.filter(notification_type=Notification.NotificationType.GENERAL).count(), 1)
 
     def test_catch_up_within_window(self):
         # Simulate a missed H-7 run: 3 days remain.
         result = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
-        self.assertEqual(result.sent_count, 2)
+        self.assertEqual(result.sent_count, 1)
 
     def test_changed_end_date_creates_new_cycle(self):
         send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
         self.employee.contract_end_date = DILI_TODAY + timedelta(days=6)
         self.employee.save()
         result = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
-        self.assertEqual(result.sent_count, 2)
-        self.assertEqual(ContractExpiryAlert.objects.filter(employee=self.employee).count(), 4)
+        self.assertEqual(result.sent_count, 1)
+        self.assertEqual(ContractExpiryAlert.objects.filter(employee=self.employee).count(), 2)
+
+    def test_inclusive_expiry_window_includes_seven_four_one_and_zero_days(self):
+        for days_remaining in (7, 4, 1, 0):
+            with self.subTest(days_remaining=days_remaining):
+                self.employee.contract_end_date = DILI_TODAY + timedelta(days=days_remaining)
+                self.employee.save(update_fields=["contract_end_date", "updated_at"])
+                result = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
+                self.assertEqual(result.evaluated_count, 1)
+                self.assertEqual(result.sent_count, 1)
+
+        for days_remaining in (8, -1):
+            with self.subTest(days_remaining=days_remaining):
+                self.employee.contract_end_date = DILI_TODAY + timedelta(days=days_remaining)
+                self.employee.save(update_fields=["contract_end_date", "updated_at"])
+                result = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
+                self.assertEqual(result.evaluated_count, 0)
+                self.assertEqual(result.sent_count, 0)
 
     def test_alert_outside_window_not_sent(self):
         self.employee.contract_end_date = DILI_TODAY + timedelta(days=20)
@@ -510,6 +608,23 @@ class ContractAlertTests(BaseFixture, TestCase):
         self.assertGreater(result.sent_count, 0)
         self.assertEqual(ContractExpiryAlert.objects.count(), 0)
         self.assertEqual(Notification.objects.count(), 0)
+
+    def test_notification_get_is_visible_to_branch_hr_and_does_not_mark_read(self):
+        send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
+        notification = Notification.objects.get(recipient_user=self.hr_user)
+        self.client.force_login(self.hr_user)
+        response = self.client.get(reverse("employee_requests:notification-list"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.employee.employee_id)
+        notification.refresh_from_db()
+        self.assertIsNone(notification.read_at)
+
+    def test_no_eligible_branch_hr_produces_actionable_no_recipient_result(self):
+        self.hr_user.groups.remove(self.staff_hr_group)
+        result = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
+        self.assertEqual(result.no_recipient_count, 1)
+        self.assertEqual(result.employees_without_recipients, [self.employee.employee_id])
+        self.assertEqual(result.sent_count, 0)
 
     def test_invalid_scope_reported_not_widened(self):
         # Employee with no resolvable branch (no assignment).
@@ -525,6 +640,20 @@ class ContractAlertTests(BaseFixture, TestCase):
         call_command("send_contract_expiry_alerts", "--dry-run", "--today", DILI_TODAY.isoformat(), stdout=out)
         self.assertIn("Dry run", out.getvalue())
 
+    def test_command_reports_delivery_failure_as_command_error(self):
+        from io import StringIO
+
+        from django.core.management.base import CommandError
+
+        errors = StringIO()
+        with (
+            patch("employees.services.contract_alerts._deliver", side_effect=RuntimeError("Synthetic write failure")),
+            self.assertLogs("employees.services.contract_alerts", level="ERROR"),
+            self.assertRaisesMessage(CommandError, "Contract expiry processing failed"),
+        ):
+            call_command("send_contract_expiry_alerts", today=DILI_TODAY.isoformat(), stdout=StringIO(), stderr=errors)
+        self.assertIn("Synthetic write failure", errors.getvalue())
+        self.assertFalse(Notification.objects.exists())
 
     def test_alerts_exclude_inactive_and_other_statuses(self):
         self.employee.employment_status = Employee.EmploymentStatus.INACTIVE
@@ -547,9 +676,10 @@ class ContractAlertTests(BaseFixture, TestCase):
                 "recipient_user_id", flat=True
             )
         )
-        self.assertIn(second.pk, recipients)
         self.assertNotIn(inactive.pk, recipients)
-        self.assertEqual(result.sent_count, 3)
+        self.assertNotIn(second.pk, recipients)
+        self.assertEqual(recipients, {self.hr_user.pk})
+        self.assertEqual(result.sent_count, 1)
 
 
 class AssignmentContractConsistencyTests(BaseFixture, TestCase):

@@ -920,6 +920,8 @@
                                         {% with s=row.status|lower %}
                                             <span class="nd-status {% if 'present' in s or 'on time' in s %}nd-status-present{% elif 'late' in s %}nd-status-late{% elif 'absent' in s %}nd-status-absent{% else %}nd-status-other{% endif %}">{{ row.status }}</span>
                                         {% endwith %}
+                                        {% if row.missing_event_details %}<div class="small">{{ row.missing_event_details }}</div>{% endif %}
+                                        <div class="small text-body-secondary">{{ row.working_duration }}</div>
                                     </td>
                                     <td>{% if row.url %}<a class="nd-link" href="{{ row.url }}">Details</a>{% else %}<span class="text-body-secondary">—</span>{% endif %}</td>
                                 </tr>

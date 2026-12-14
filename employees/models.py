@@ -39,8 +39,8 @@ class Employee(models.Model):
     class Gender(models.TextChoices):
         MALE = "male", "Male"
         FEMALE = "female", "Female"
-        OTHER = "other", "Other"
-        PREFER_NOT_TO_SAY = "prefer_not_to_say", "Prefer not to say"
+
+    LEGACY_GENDER_LABELS = {"other": "Other", "prefer_not_to_say": "Prefer not to say"}
 
     class MaritalStatus(models.TextChoices):
         SINGLE = "single", "Single"
@@ -234,7 +234,27 @@ class Employee(models.Model):
         if self.emergency_contact_name and not self.emergency_contact_relationship:
             raise ValidationError({"emergency_contact_relationship": "Emergency contact relationship is required when a contact is provided."})
 
+    def get_gender_display(self):
+        return self.Gender(self.gender).label if self.gender in self.Gender.values else self.LEGACY_GENDER_LABELS.get(self.gender, self.gender)
+
+    def _has_unchanged_legacy_gender(self, using=None):
+        return bool(
+            self.pk and not self._state.adding and self.gender
+            and self.gender not in self.Gender.values
+            and type(self).objects.using(using or self._state.db).filter(pk=self.pk, gender=self.gender).exists()
+        )
+
+    def clean_fields(self, exclude=None):
+        exclude = set(exclude or ())
+        if "gender" not in exclude and self._has_unchanged_legacy_gender():
+            exclude.add("gender")
+        super().clean_fields(exclude=exclude)
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if (update_fields is None or "gender" in update_fields) and self.gender not in ("", *self.Gender.values):
+            if not self._has_unchanged_legacy_gender(kwargs.get("using")):
+                raise ValidationError({"gender": "Select Male or Female, or leave the field empty."})
         if not self.employee_id:
             self.employee_id = self.generate_employee_id()
         if not self.qr_token:
@@ -319,63 +339,61 @@ class EmployeeAssignment(models.Model):
 
     def clean(self):
         super().clean()
-        # Populate an omitted end date with the contract end before validating, so a
-        # finite contract never leaves an assignment effectively unlimited.
-        self.apply_contract_end_default()
         errors = {}
-        if self.end_date and self.end_date < self.start_date:
+        if self.start_date is None:
+            errors["start_date"] = "Assignment start date is required."
+        if self.start_date is not None and self.end_date is not None and self.end_date < self.start_date:
             errors["end_date"] = "End date cannot be earlier than start date."
         errors.update(self.contract_consistency_errors())
-        errors.update(self.overlapping_primary_errors())
+        if self.start_date is not None and not (
+            self.end_date is not None and self.end_date < self.start_date
+        ):
+            errors.update(self.overlapping_primary_errors())
         if errors:
             raise ValidationError(errors)
 
     def apply_contract_end_default(self):
-        """Bound an open-ended assignment by the employee's finite contract end.
-
-        When the assignment end date is omitted and the contract has a finite end
-        date, the contract end is stored as the assignment end date. Explicit end
-        dates are preserved, and historical rows are never rewritten (this only
-        runs when the assignment is being saved or edited).
-        """
-        if self.end_date is None and self.employee_id:
-            employee = self.employee if self.employee_id else None
-            contract_end = getattr(employee, "contract_end_date", None) if employee is not None else None
-            if contract_end is not None:
-                self.end_date = contract_end
+        """Return the explicit end date without inventing a stored assignment date."""
         return self.end_date
 
-    def overlapping_primary_errors(self):
-        """Reject overlapping PRIMARY assignments (inclusive date ranges).
-
-        The database only forbids two *open* primary assignments; two primary
-        assignments with finite end dates can still overlap in time. A valid
-        primary assignment must not overlap another primary assignment for the
-        same employee. ``None`` end dates are treated as open-ended.
-        """
-        if not self.is_primary or not self.start_date or not self.employee_id:
-            return {}
-        others = EmployeeAssignment.objects.filter(
-            employee_id=self.employee_id, is_primary=True,
-        ).exclude(pk=self.pk)
+    def overlapping_primary_assignments(self):
+        """Return other primary assignments whose inclusive effective dates overlap."""
+        if not self.is_primary or self.start_date is None or not self.employee_id:
+            return []
+        excluded = set(getattr(self, "_confirmed_transition_exclusions", ()))
         start = self.start_date
-        end = self.end_date
-        for other in others:
-            if other.start_date is None:
-                continue
-            other_end = other.end_date
-            # Inclusive overlap: the ranges intersect when neither starts after the other ends.
+        end = self.effective_end_date
+        overlaps = []
+        for other in (
+            EmployeeAssignment.objects.filter(
+                employee_id=self.employee_id, is_primary=True,
+            )
+            .exclude(pk=self.pk)
+            .exclude(pk__in=excluded)
+            .select_related("employee")
+            .order_by("start_date", "pk")
+        ):
+            other_end = other.effective_end_date
             if other_end is not None and start > other_end:
                 continue
             if end is not None and other.start_date > end:
                 continue
-            return {
-                "start_date": (
-                    "This assignment overlaps another primary assignment for this employee "
-                    f"({other.start_date} to {other_end or 'open'})."
-                )
-            }
-        return {}
+            overlaps.append(other)
+        return overlaps
+
+    def overlapping_primary_errors(self):
+        """Reject ambiguous primary placement across inclusive contract-bounded dates."""
+        overlaps = self.overlapping_primary_assignments()
+        if not overlaps:
+            return {}
+        other = overlaps[0]
+        return {
+            "start_date": (
+                "This assignment overlaps another primary assignment for this employee "
+                f"({other.start_date} to {other.effective_end_date or 'open'}). "
+                "Close the previous assignment explicitly before saving a transfer."
+            )
+        }
 
     def contract_consistency_errors(self):
         """Validate this assignment against the employee's finite contract dates.
@@ -391,7 +409,7 @@ class EmployeeAssignment(models.Model):
         """
         errors = {}
         employee = self.employee if self.employee_id else None
-        if employee is None or not self.start_date:
+        if employee is None or self.start_date is None:
             return errors
         contract_start = employee.contract_start_date
         contract_end = employee.contract_end_date

@@ -1,4 +1,6 @@
 import base64
+from copy import copy
+from hashlib import sha256
 import math
 import binascii
 import csv
@@ -24,8 +26,9 @@ from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.contrib.auth.views import redirect_to_login
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.signing import BadSignature, Signer
 from django.core.paginator import Paginator
-from django.db import DatabaseError, IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Count, Exists, F, OuterRef, Prefetch, Q, Sum
 from django.db.models.deletion import ProtectedError
 from django.http import Http404, HttpResponse, JsonResponse
@@ -43,17 +46,21 @@ from core.permissions import (
     can_manage_groups,
     effective_primary_assignments,
     offices_for_user,
+    parse_record_id,
     require_office_scoped_admin,
 )
 from employees.models import Employee, EmployeeAssignment
 from organization.models import Department, Office
 
 from .forms import (
+    ScheduleTimingCorrectionForm,
     AttendanceDeviceForm,
     AttendancePolicyForm,
     AttendanceReportFilterForm,
+    DeactivationScheduleRecoveryForm,
     EmployeeScheduleForm,
     HolidayForm,
+    LegacyScheduleRecoveryForm,
     ShiftForm,
     eligible_assignments,
     eligible_shifts,
@@ -74,6 +81,17 @@ from .services.face_engine import FaceEngine, FaceEngineError, get_face_model_st
 from .services.face_attendance import verify_attendance_frame
 from .services.face_liveness import get_face_liveness_status
 from .services.scheduling import (
+    GenerationResult,
+    ScheduleTimingChange,
+    SCHEDULE_TIMING_FIELDS,
+    SHIFT_TIMING_FIELDS,
+    apply_shift_timing_plan,
+    lock_schedule_scope,
+    lock_sqlite_schedule_writer,
+    schedule_audit_timing,
+    schedule_timing_values,
+    shift_schedule_plan,
+    snapshot_timing_values,
     ShiftTimingError,
     assignment_position_label,
     build_schedule_snapshot,
@@ -81,20 +99,47 @@ from .services.scheduling import (
     format_minutes,
     holidays_on,
     overlapping_schedules,
+    office_timezone,
+    AmbiguousAttendancePolicy,
     policy_for,
     sync_holiday_schedules,
     sync_shift_general_schedule_changes,
 )
+
+
+def schedule_preview_signature(user, payload, token=None):
+    signer = Signer(salt="attendance.schedule-preview")
+    digest = sha256(json.dumps([user.pk, payload], default=str, sort_keys=True).encode()).hexdigest()
+    if token is None:
+        return signer.sign(digest)
+    try:
+        return signer.unsign(token) == digest
+    except BadSignature:
+        return False
+
+
+def shift_plan_payload(shift, plan):
+    return [shift.pk, shift.updated_at, [
+        (row.schedule.pk, row.schedule.status, schedule_timing_values(row.schedule),
+         row.disposition, row.reason, snapshot_timing_values(row.snapshot) if row.snapshot else None)
+        for row in plan
+    ]]
 from .services.workflow import (
     BREAK_OUT,
     CHECK_IN,
-    CHECKOUT_GRACE_MINUTES,
     LABELS,
+    SEQUENCE,
     EventRejected,
     apply_event_to_record,
+    attendance_policy_for_schedule,
     decide_next_event,
+    attendance_facts,
+    attendance_indicator_filter,
+    attendance_closing_at,
     next_event_type,
     recalculate_record,
+    recorded_events,
+    schedule_attendance_eligibility,
     schedule_candidates,
     session_state,
 )
@@ -405,6 +450,12 @@ class AttendanceDeactivateView(AttendanceAccessMixin, View):
         value = getattr(item, self.state_field)
         return value is not False and value != self.inactive_value
 
+    def confirmation_context(self, item):
+        return {}
+
+    def save_deactivation(self, item, update_fields):
+        item.save(update_fields=update_fields)
+
     def get(self, request, *args, **kwargs):
         item = self.get_object()
         if not self._is_active(item):
@@ -420,6 +471,7 @@ class AttendanceDeactivateView(AttendanceAccessMixin, View):
                 "warning": "This status change is recorded in the audit trail; history will not be deleted.",
                 "confirm_label": self.action_label,
                 "back_url": reverse(self.back_route),
+                **self.confirmation_context(item),
             },
         )
 
@@ -447,7 +499,7 @@ class AttendanceDeactivateView(AttendanceAccessMixin, View):
             update_fields = [self.state_field]
             if any(field.name == "updated_at" for field in item._meta.fields):
                 update_fields.append("updated_at")
-            item.save(update_fields=update_fields)
+            self.save_deactivation(item, update_fields)
         messages.success(request, f"{item} was {self.action_label.lower()}d.")
         return redirect(self.back_route)
 
@@ -551,12 +603,32 @@ class ShiftDeactivateView(AttendanceDeactivateView):
     permission_required = "attendance.change_shift"
     back_route = "attendance:shift-list"
 
+    def confirmation_context(self, item):
+        revised = copy(item)
+        revised.is_active = False
+        plan = shift_schedule_plan(revised, item, None, set(), now=timezone.now())
+        payload = ["deactivate", shift_plan_payload(item, plan)]
+        return {"schedule_plan": plan, "schedule_preview_token": schedule_preview_signature(self.request.user, payload)}
+
+    def save_deactivation(self, item, update_fields):
+        item.deactivated_at = timezone.now()
+        item.save(update_fields=[*update_fields, "deactivated_at"], _schedule_sync=True)
+        sync_shift_general_schedule_changes(item, actor_user=self.request.user)
+
     def post(self, request, *args, **kwargs):
         item = self.get_object()
-        response = super().post(request, *args, **kwargs)
-        item.refresh_from_db()
-        sync_shift_general_schedule_changes(item, actor_user=request.user)
-        return response
+        try:
+            with transaction.atomic():
+                lock_schedule_scope(item.office_id)
+                item = Shift.objects.select_for_update().get(pk=item.pk)
+                preview = self.confirmation_context(item)
+                if request.POST.get("schedule_preview_token") != preview["schedule_preview_token"]:
+                    return self.get(request, *args, **kwargs)
+                return super().post(request, *args, **kwargs)
+        except (DatabaseError, ValidationError, RuntimeError):
+            logger.exception("Shift deactivation and schedule synchronization failed.")
+            messages.error(request, "The shift and its schedules could not be deactivated together.")
+            return self.get(request, *args, **kwargs)
 
 
 class HolidayDeactivateView(AttendanceDeactivateView):
@@ -604,6 +676,7 @@ class ModelFormContextMixin:
     template_name = "attendance/model_form.html"
     page_title = ""
     back_route = ""
+    defer_success_message = False
 
     def dispatch(self, request, *args, **kwargs):
         reason = attendance_write_error(request.user, self.model)
@@ -650,7 +723,9 @@ class ModelFormContextMixin:
                 "The schedule was saved because working on holidays is allowed.",
             )
         response = super().form_valid(form)
-        messages.success(self.request, f"{self.page_title} saved successfully.")
+        self.after_form_save(form)
+        if not self.defer_success_message:
+            messages.success(self.request, f"{self.page_title} saved successfully.")
         office = getattr(self.object, "office", None) or getattr(getattr(self.object, "shift", None), "office", None)
         log_action(
             actor_user=self.request.user,
@@ -663,6 +738,9 @@ class ModelFormContextMixin:
             ip_address=self.request.META.get("REMOTE_ADDR"),
         )
         return response
+
+    def after_form_save(self, form):
+        return None
 
 
 class ModelCreateView(AttendanceAccessMixin, ModelFormContextMixin, CreateView):
@@ -782,7 +860,88 @@ class ShiftDetailView(ModelDetailView):
         return context
 
 
-class ShiftCreateView(ModelCreateView):
+class ShiftSaveMixin:
+    defer_success_message = True
+
+    def after_form_save(self, form):
+        apply_shift_timing_plan(self.schedule_plan, self.request.user)
+        if (self.previous_shift and self.object.is_active and not self.object.recurring_schedule_enabled
+                and not self.previous_shift.recurring_schedule_enabled):
+            self.schedule_sync_result = GenerationResult()
+            return
+        sync_options = {}
+        if self.effective_sync_date is not None:
+            sync_options.update(effective_date=self.effective_sync_date, previous_shift=self.previous_shift)
+        self.schedule_sync_result = sync_shift_general_schedule_changes(
+            self.object, actor_user=self.request.user, **sync_options,
+        )
+
+    def form_valid(self, form):
+        self.schedule_plan = []
+        self.previous_shift = None
+        self.effective_sync_date = None
+        try:
+            with transaction.atomic():
+                if self.object is not None:
+                    lock_schedule_scope(self.object.office_id)
+                    self.previous_shift = Shift.objects.select_for_update().get(pk=self.object.pk)
+                    proposed = form.instance
+                    timing_changed = any(getattr(proposed, field) != getattr(self.previous_shift, field)
+                                         for field in SHIFT_TIMING_FIELDS)
+                    effective = form.cleaned_data.get("effective_work_date") if timing_changed else None
+                    if timing_changed:
+                        if effective is None:
+                            form.add_error("effective_work_date", "Choose the first work date to synchronize.")
+                            return self.form_invalid(form)
+                        if effective < timezone.localdate(timezone=office_timezone(proposed.office)):
+                            form.add_error("effective_work_date", "Choose today or a later work date in the office timezone.")
+                            return self.form_invalid(form)
+                    self.effective_sync_date = effective
+                    active_changed = proposed.is_active != self.previous_shift.is_active
+                    if timing_changed or active_changed:
+                        targets = {assignment.pk for assignment in form.cleaned_data["target_assignments"]}
+                        self.schedule_plan = shift_schedule_plan(
+                            proposed, self.previous_shift, effective, targets, now=timezone.now(),
+                        )
+                        inputs = {key: values for key, values in self.request.POST.lists()
+                                  if key not in {"csrfmiddlewaretoken", "action", "schedule_preview_token"}}
+                        payload = ["shift-edit", shift_plan_payload(self.previous_shift, self.schedule_plan), inputs]
+                        if self.request.POST.get("action") == "preview" or not schedule_preview_signature(
+                            self.request.user, payload, self.request.POST.get("schedule_preview_token", ""),
+                        ):
+                            return self.render_to_response(self.get_context_data(
+                                form=form, summary_rows=form.summary_rows(), schedule_plan=self.schedule_plan,
+                                schedule_preview_token=schedule_preview_signature(self.request.user, payload),
+                            ))
+                        if active_changed:
+                            proposed.deactivated_at = None if proposed.is_active else timezone.now()
+                    elif self.request.POST.get("schedule_preview_token"):
+                        form.add_error(None, "The Shift changed after this preview. Review the current Shift before saving.")
+                        return self.form_invalid(form)
+                form.confirmed_schedule_sync = True
+                response = super().form_valid(form)
+        except Exception:
+            logger.exception("Shift save and schedule synchronization failed.")
+            form.add_error(
+                None,
+                "The shift and its schedules could not be saved consistently. "
+                "No changes were saved. Please try again, or contact an administrator if this continues.",
+            )
+            return self.form_invalid(form)
+
+        if response.status_code == 302:
+            messages.success(self.request, f"{self.page_title} saved successfully.")
+            self.add_schedule_sync_message(self.schedule_sync_result)
+            if self.schedule_plan:
+                changed = sum(row.disposition == "Update" for row in self.schedule_plan)
+                messages.info(self.request, f"Synchronized timing on {changed} saved schedule(s).")
+        return response
+
+    def add_schedule_sync_message(self, result):
+        return None
+
+
+class ShiftCreateView(ShiftSaveMixin, ModelCreateView):
     template_name = "attendance/shift_form.html"
     form_receives_user = True
     model = Shift
@@ -792,20 +951,22 @@ class ShiftCreateView(ModelCreateView):
     back_route = "attendance:shift-list"
     list_route = "attendance:shift-list"
 
-    def form_valid(self, form):
-        response = super().form_valid(form)
-        shift = self.object
-        if shift.recurring_schedule_enabled:
-            result = sync_shift_general_schedule_changes(shift, actor_user=self.request.user)
+    def after_form_save(self, form):
+        if self.object.recurring_schedule_enabled:
+            super().after_form_save(form)
+        else:
+            self.schedule_sync_result = None
+
+    def add_schedule_sync_message(self, result):
+        if self.object.recurring_schedule_enabled:
             messages.info(
                 self.request,
                 f"General Schedule generated {result.created_count} routine schedule(s) "
                 f"({result.skipped_holiday_count} holidays skipped, {result.conflict_count} conflicts reported).",
             )
-        return response
 
 
-class ShiftUpdateView(ModelUpdateView):
+class ShiftUpdateView(ShiftSaveMixin, ModelUpdateView):
     template_name = "attendance/shift_form.html"
     form_receives_user = True
     model = Shift
@@ -816,11 +977,8 @@ class ShiftUpdateView(ModelUpdateView):
     detail_route = "attendance:shift-detail"
     queryset = Shift.objects.select_related("office")
 
-    def form_valid(self, form):
-        response = super().form_valid(form)
-        shift = self.object
-        result = sync_shift_general_schedule_changes(shift, actor_user=self.request.user)
-        if shift.recurring_schedule_enabled:
+    def add_schedule_sync_message(self, result):
+        if self.object.recurring_schedule_enabled:
             messages.info(
                 self.request,
                 f"General Schedule synced: {result.created_count} schedule(s) created, "
@@ -831,7 +989,6 @@ class ShiftUpdateView(ModelUpdateView):
                 self.request,
                 f"General Schedule disabled: {result.cancelled_count} future routine schedule(s) cancelled.",
             )
-        return response
 
 
 def scope_schedules(user, queryset):
@@ -882,6 +1039,7 @@ class ScheduleListView(ModelListView):
         ("shift_id", "shift_id", "Shift", lambda: Shift.objects.order_by("name").values_list("id", "name")),
         ("schedule_source", "schedule_source", "Source", EmployeeSchedule.ScheduleSource.choices),
         ("status", "status", "Status", EmployeeSchedule.Status.choices),
+        ("duty", "is_business_trip", "Duty", (("True", "Business Trip"),)),
     )
     date_filter_fields = {"start_date": "work_date", "end_date": "work_date"}
 
@@ -889,12 +1047,14 @@ class ScheduleListView(ModelListView):
         return scope_schedules(self.request.user, EmployeeSchedule.objects.select_related(
             "employee_assignment__employee", "employee_assignment__position__office",
             "employee_assignment__position__department", "shift__office", "attendance_record__leave_request",
-        ))
+        ).annotate(is_business_trip=Q(attendance_record__business_trip_request__isnull=False)))
 
     def get_row_actions(self, item):
         if (
             item.status in EmployeeSchedule.LIVE_STATUSES
+            and item.scheduled_start_at > timezone.now()
             and not AttendanceRecord.objects.filter(schedule_id=item.pk).exists()
+            and not item.face_verification_logs.exists()
             and self.request.user.is_superuser
             and self.request.user.has_perm("attendance.change_employeeschedule")
         ):
@@ -941,7 +1101,7 @@ class ScheduleDetailView(ModelDetailView):
             ("Scheduled break start", schedule.scheduled_break_start_display),
             ("Scheduled break end", schedule.scheduled_break_end_display),
             ("Scheduled end", schedule.scheduled_end_display),
-            ("Break duration", f"{schedule.break_minutes} minutes"),
+            ("Break duration", f"{schedule.break_minutes} minutes" if schedule.break_minutes is not None else "Unavailable"),
             ("Scheduled work duration", f"{schedule.work_duration_display} (break excluded)"),
             ("Grace period (frozen with the schedule)", f"{schedule.effective_grace_minutes} minutes"),
             ("Early check-in window (frozen)", f"{schedule.effective_early_checkin_minutes} minutes"),
@@ -968,12 +1128,34 @@ class ScheduleDetailView(ModelDetailView):
         )
         context["can_cancel"] = (
             schedule.status in EmployeeSchedule.LIVE_STATUSES
+            and schedule.scheduled_start_at > timezone.now()
             and record is None
+            and not schedule.face_verification_logs.exists()
             and self.request.user.is_superuser
             and self.request.user.has_perm("attendance.change_employeeschedule")
         )
         context["action_url"] = reverse("attendance:schedule-cancel", args=[schedule.pk])
         context["action_label"] = "Cancel schedule"
+        context["can_correct_timing"] = self.request.user.has_perms(ScheduleTimingCorrectionView.permission_required)
+        context["can_recover_legacy_schedule"] = (
+            schedule.status == EmployeeSchedule.Status.CANCELLED
+            and not schedule.cancellation_reason
+            and not schedule.deactivation_records.exists()
+            and self.request.user.is_superuser
+            and self.request.user.has_perm("attendance.change_employeeschedule")
+        )
+        context["can_review_deactivation_recovery"] = (
+            schedule.status == EmployeeSchedule.Status.CANCELLED
+            and schedule.deactivation_records.filter(restored_at__isnull=True).exists()
+            and self.request.user.is_superuser
+            and self.request.user.has_perm("attendance.change_employeeschedule")
+        )
+        context["deactivation_recovery_url"] = reverse(
+            "attendance:schedule-recover-deactivation", args=[schedule.pk]
+        )
+        context["legacy_recovery_url"] = reverse(
+            "attendance:schedule-recover-legacy", args=[schedule.pk]
+        )
         return context
 
 
@@ -991,6 +1173,7 @@ class ScheduleFormMixin:
             preview_url=reverse("attendance:schedule-preview"),
             schedule_pk=self.object.pk if getattr(self, "object", None) and self.object.pk else "",
             historical_notes=getattr(form, "historical_notes", []),
+            shift_timing_out_of_sync=getattr(form, "shift_timing_out_of_sync", False),
         )
         return context
 
@@ -999,6 +1182,25 @@ class ScheduleCreateView(ScheduleFormMixin, ModelCreateView):
     permission_required = "attendance.add_employeeschedule"
     page_title = "Add Employee Schedule"
     list_route = "attendance:schedule-list"
+
+    def form_valid(self, form):
+        if self.request.POST.get("action") == "preview":
+            return super().form_valid(form)
+        schedule = form.instance
+        with transaction.atomic():
+            lock_schedule_scope(schedule.shift.office_id)
+            shift = Shift.objects.select_for_update().get(pk=schedule.shift_id)
+            if not shift.is_active:
+                form.add_error("shift", "The Shift was deactivated. Select an active Shift.")
+                return self.form_invalid(form)
+            schedule.shift = shift
+            try:
+                schedule.take_snapshot()
+                schedule.full_clean()
+            except (ShiftTimingError, ValidationError) as exc:
+                form.add_error(None, exc.messages if isinstance(exc, ValidationError) else exc.message)
+                return self.form_invalid(form)
+            return super().form_valid(form)
 
 
 class ScheduleUpdateView(ScheduleFormMixin, ModelUpdateView):
@@ -1011,6 +1213,128 @@ class ScheduleUpdateView(ScheduleFormMixin, ModelUpdateView):
     queryset = EmployeeSchedule.objects.select_related(
         "employee_assignment__employee", "employee_assignment__position", "shift__office"
     )
+
+    def post(self, request, *args, **kwargs):
+        schedule = self.get_object()
+        source_office_id = schedule.shift.office_id
+        office_ids = {source_office_id}
+        destination_id = parse_record_id(request.POST.get("office"))
+        if destination_id and offices_for_user(request.user).filter(pk=destination_id).exists():
+            office_ids.add(destination_id)
+        with transaction.atomic():
+            for office_id in sorted(office_ids):
+                lock_schedule_scope(office_id)
+            if self.get_object().shift.office_id != source_office_id:
+                messages.error(request, "The schedule moved to another office. Review its current details before editing.")
+                return redirect("attendance:schedule-detail", pk=schedule.pk)
+            return super().post(request, *args, **kwargs)
+
+    def form_valid(self, form):
+        refresh_requested = form.cleaned_data.get("refresh_shift_timing", False)
+        before = None
+        if refresh_requested and self.request.POST.get("action") != "preview":
+            saved_schedule = EmployeeSchedule.objects.select_related("shift__office").get(pk=self.object.pk)
+            before = {
+                **schedule_audit_timing(saved_schedule),
+                "timing_override": saved_schedule.timing_override,
+                "grace_period_minutes": saved_schedule.grace_period_minutes,
+                "early_checkin_window_minutes": saved_schedule.early_checkin_window_minutes,
+            }
+        response = super().form_valid(form)
+        if before is not None and response.status_code == 302:
+            schedule = self.object
+            after = {
+                **schedule_audit_timing(schedule),
+                "timing_override": schedule.timing_override,
+                "grace_period_minutes": schedule.grace_period_minutes,
+                "early_checkin_window_minutes": schedule.early_checkin_window_minutes,
+            }
+            log_action(
+                actor_user=self.request.user,
+                office=schedule.shift.office,
+                action=AuditLog.Action.UPDATE,
+                entity_type="EmployeeSchedule",
+                object_id=schedule.pk,
+                before_data=before,
+                after_data=after,
+                reason="Employee schedule refreshed from the current Shift timing.",
+                ip_address=self.request.META.get("REMOTE_ADDR"),
+            )
+        return response
+
+
+class ScheduleTimingCorrectionView(AttendanceAccessMixin, View):
+    permission_required = (
+        "attendance.view_employeeschedule", "attendance.change_employeeschedule", "attendance.correct_schedule_timing",
+    )
+    template_name = "attendance/schedule_timing_correction.html"
+
+    def get_schedule(self, pk):
+        return get_object_or_404(scope_schedules(self.request.user, EmployeeSchedule.objects.all()), pk=pk)
+
+    def render_form(self, schedule, form, plan=None, token=""):
+        return render(self.request, self.template_name, {
+            "schedule": schedule, "form": form, "schedule_plan": plan,
+            "schedule_preview_token": token, "attendance_record": getattr(schedule, "attendance_record", None),
+        })
+
+    def get(self, request, pk):
+        schedule = self.get_schedule(pk)
+        tz = office_timezone(schedule.office)
+        initial = {field: timezone.localtime(value, tz).strftime("%H:%M:%S")
+                   for field, value in zip(SHIFT_TIMING_FIELDS, schedule_timing_values(schedule)) if value is not None}
+        return self.render_form(schedule, ScheduleTimingCorrectionForm(initial=initial))
+
+    def post(self, request, pk):
+        schedule = self.get_schedule(pk)
+        form = ScheduleTimingCorrectionForm(request.POST)
+        if not form.is_valid():
+            return self.render_form(schedule, form)
+
+        with transaction.atomic():
+            lock_schedule_scope(schedule.office.pk)
+            schedule = self.get_schedule(pk)
+            record = AttendanceRecord.objects.select_for_update().filter(schedule=schedule).first()
+            proposed = SimpleNamespace(
+                office=schedule.office, grace_period_minutes=schedule.effective_grace_minutes,
+                early_checkin_window_minutes=schedule.effective_early_checkin_minutes,
+                **{field: form.cleaned_data[field] for field in SHIFT_TIMING_FIELDS},
+            )
+            try:
+                snapshot = build_schedule_snapshot(proposed, schedule.work_date)
+            except ShiftTimingError as exc:
+                form.add_error(exc.field, exc.message)
+                return self.render_form(schedule, form)
+            times = snapshot_timing_values(snapshot)
+            if overlapping_schedules(schedule.employee.pk, snapshot.start, snapshot.end, exclude_pk=schedule.pk).exists():
+                form.add_error(None, "The corrected interval overlaps another saved schedule.")
+                return self.render_form(schedule, form)
+
+            reason = form.cleaned_data["reason"]
+            payload = ["correction", schedule.pk, schedule.updated_at, record.updated_at if record else None, times, reason]
+            if request.POST.get("action") != "save" or not schedule_preview_signature(
+                request.user, payload, request.POST.get("schedule_preview_token", ""),
+            ):
+                return self.render_form(
+                    schedule, form, [ScheduleTimingChange(schedule, "Correct", reason, snapshot)],
+                    schedule_preview_signature(request.user, payload),
+                )
+
+            before = schedule_audit_timing(schedule)
+            before["timing_override"] = schedule.timing_override
+            before["expected_minutes"] = schedule.scheduled_work_minutes
+            for field, value in zip(SCHEDULE_TIMING_FIELDS, times):
+                setattr(schedule, field, value)
+            schedule.timing_override = True
+            schedule.save(update_fields=[*SCHEDULE_TIMING_FIELDS, "timing_override", "updated_at"])
+            after = schedule_audit_timing(schedule)
+            after.update(timing_override=True, expected_minutes=schedule.scheduled_work_minutes,
+                         attendance_record_id=record.pk if record else None)
+            log_action(actor_user=request.user, office=schedule.office, action=AuditLog.Action.UPDATE,
+                       entity_type="EmployeeSchedule", object_id=schedule.pk, before_data=before,
+                       after_data=after, reason=reason, ip_address=request.META.get("REMOTE_ADDR"))
+        messages.success(request, "Saved schedule timing corrected.")
+        return redirect("attendance:schedule-detail", pk=schedule.pk)
 
 
 class SchedulePreviewView(AttendanceAccessMixin, View):
@@ -1027,8 +1351,6 @@ class SchedulePreviewView(AttendanceAccessMixin, View):
         )
 
     def get(self, request):
-        from core.permissions import parse_record_id
-
         params = request.GET
         office_id = parse_record_id(params.get("office"))
         assignment_id = parse_record_id(params.get("employee_assignment"))
@@ -1049,7 +1371,7 @@ class SchedulePreviewView(AttendanceAccessMixin, View):
         existing = None
         if schedule_id:
             existing = scope_schedules(
-                request.user, EmployeeSchedule.objects.select_related("shift__office")
+                request.user, EmployeeSchedule.objects.select_related("shift__office", "attendance_record__attendance_policy")
             ).filter(pk=schedule_id).first()
             if existing is None:
                 raise PermissionDenied("This schedule is outside your authorized scope.")
@@ -1088,6 +1410,7 @@ class SchedulePreviewView(AttendanceAccessMixin, View):
             and existing.employee_assignment_id == assignment.pk
             and existing.shift_id == shift.pk
             and existing.work_date == work_date
+            and params.get("refresh_shift_timing") != "true"
         )
         if same_as_saved:  # show the frozen snapshot, not the (possibly edited) shift template
             start, break_start, break_end, end = (
@@ -1118,6 +1441,20 @@ class SchedulePreviewView(AttendanceAccessMixin, View):
                     f"This employee already has an overlapping schedule on {clash.work_date} "
                     f"({clash.scheduled_start_display} to {clash.scheduled_end_display}). Saving will be refused."
                 )
+        try:
+            if same_as_saved:
+                policy = attendance_policy_for_schedule(existing, getattr(existing, "attendance_record", None))
+            else:
+                policy = policy_for(shift.office, work_date, shift=shift)
+        except AmbiguousAttendancePolicy as exc:
+            return JsonResponse({"ok": False, "errors": [str(exc)]})
+        closes = attendance_closing_at(end, shift.office, policy)
+        if closes is None:
+            warnings.append("No configured attendance closing policy applies to this shift and work date.")
+        closing_label = (
+            timezone.localtime(closes, timezone=office_timezone(shift.office)).strftime("%Y-%m-%d %H:%M:%S %Z")
+            if closes is not None else "No closing deadline configured"
+        )
         local = lambda value: format_local(value, work_date)  # noqa: E731
         return JsonResponse({
             "ok": True,
@@ -1135,8 +1472,9 @@ class SchedulePreviewView(AttendanceAccessMixin, View):
                 "scheduled_break_start": local(break_start),
                 "scheduled_break_end": local(break_end),
                 "scheduled_end": local(end),
-                "break_duration": f"{break_minutes} minutes",
-                "work_duration": f"{format_minutes(work_minutes)} (break excluded)",
+                "attendance_closes_at": closing_label,
+                "break_duration": f"{break_minutes} minutes" if break_minutes is not None else "Unavailable",
+                "work_duration": f"{format_minutes(work_minutes)} (break excluded)" if work_minutes is not None else "Unavailable",
                 "sequence": ["CHECK_IN", "BREAK_OUT", "BREAK_IN", "CHECK_OUT"],
             },
         })
@@ -1153,12 +1491,10 @@ class ScheduleCancelView(AttendanceAccessMixin, View):
         return super().dispatch(request, *args, **kwargs)
 
     def _get_schedule(self, pk, *, lock=False):
-        queryset = EmployeeSchedule.objects.select_related(
-            "attendance_record",
-            "employee_assignment__position__office",
-        )
+        queryset = EmployeeSchedule.objects.all()
         if lock:
-            queryset = queryset.select_for_update()
+            authorized = scope_schedules(self.request.user, queryset)
+            return get_object_or_404(queryset.select_for_update(), pk__in=authorized.values("pk"), pk=pk)
         return get_object_or_404(scope_schedules(self.request.user, queryset), pk=pk)
 
     def get(self, request, pk):
@@ -1166,8 +1502,9 @@ class ScheduleCancelView(AttendanceAccessMixin, View):
         if schedule.status not in EmployeeSchedule.LIVE_STATUSES:
             messages.error(request, "Only a planned or published schedule can be cancelled.")
             return redirect("attendance:schedule-detail", pk=schedule.pk)
-        if hasattr(schedule, "attendance_record"):
-            messages.error(request, "A schedule linked to an attendance record cannot be cancelled.")
+        if (schedule.scheduled_start_at <= timezone.now() or hasattr(schedule, "attendance_record")
+                or schedule.face_verification_logs.exists()):
+            messages.error(request, "A started schedule or a schedule with attendance evidence cannot be cancelled.")
             return redirect("attendance:schedule-detail", pk=schedule.pk)
         return render(
             request,
@@ -1184,15 +1521,19 @@ class ScheduleCancelView(AttendanceAccessMixin, View):
 
     def post(self, request, pk):
         with transaction.atomic():
+            lock_sqlite_schedule_writer()
+            lock_schedule_scope(self._get_schedule(pk).shift.office_id)
             schedule = self._get_schedule(pk, lock=True)
             if schedule.status not in EmployeeSchedule.LIVE_STATUSES:
                 messages.error(request, "Only a planned or published schedule can be cancelled.")
                 return redirect("attendance:schedule-detail", pk=schedule.pk)
-            if hasattr(schedule, "attendance_record"):
-                messages.error(request, "A schedule linked to an attendance record cannot be cancelled.")
+            if (schedule.scheduled_start_at <= timezone.now() or hasattr(schedule, "attendance_record")
+                    or schedule.face_verification_logs.exists()):
+                messages.error(request, "A started schedule or a schedule with attendance evidence cannot be cancelled.")
                 return redirect("attendance:schedule-detail", pk=schedule.pk)
             previous_status = schedule.status
             schedule.status = EmployeeSchedule.Status.CANCELLED
+            schedule.cancellation_reason = EmployeeSchedule.CancellationReason.MANUAL
             schedule.full_clean()
             log_action(
                 actor_user=request.user,
@@ -1205,8 +1546,203 @@ class ScheduleCancelView(AttendanceAccessMixin, View):
                 reason="Scheduled shift cancelled; schedule record retained.",
                 ip_address=request.META.get("REMOTE_ADDR"),
             )
-            schedule.save(update_fields=["status", "updated_at"])
+            schedule.save(update_fields=["status", "cancellation_reason", "updated_at"])
         messages.success(request, "Schedule cancelled.")
+        return redirect("attendance:schedule-detail", pk=schedule.pk)
+
+
+class LegacyScheduleRecoveryView(ScheduleCancelView):
+    """Explicit, one-schedule recovery for cancelled rows without reliable provenance."""
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_superuser:
+            raise PermissionDenied("Only a superuser may review legacy schedule recovery.")
+        return super().dispatch(request, *args, **kwargs)
+
+    def _render_preview(self, request, schedule, form=None, check=None):
+        if check is None:
+            from attendance.services.schedule_recovery import check_legacy_schedule_recovery
+
+            check = check_legacy_schedule_recovery(schedule)
+        if form is None and check.allowed:
+            form = LegacyScheduleRecoveryForm(
+                initial={"target_status": EmployeeSchedule.Status.SCHEDULED}
+            )
+        timing_rows = []
+        timing_basis = ""
+        if check.allowed:
+            snapshot = check.snapshot
+            timing_basis = (
+                "Current Shift timing will be used."
+                if snapshot is not None
+                else "Saved individual timing will be preserved."
+            )
+            timing_rows = [
+                (
+                    "Start",
+                    format_local(snapshot.start, schedule.work_date)
+                    if snapshot is not None else schedule.scheduled_start_display,
+                ),
+                (
+                    "Break start",
+                    format_local(snapshot.break_start, schedule.work_date)
+                    if snapshot is not None and snapshot.break_start
+                    else schedule.scheduled_break_start_display,
+                ),
+                (
+                    "Break end",
+                    format_local(snapshot.break_end, schedule.work_date)
+                    if snapshot is not None and snapshot.break_end
+                    else schedule.scheduled_break_end_display,
+                ),
+                (
+                    "End",
+                    format_local(snapshot.end, schedule.work_date)
+                    if snapshot is not None else schedule.scheduled_end_display,
+                ),
+            ]
+        return render(
+            request,
+            "attendance/schedule_recovery.html",
+            {
+                "page_title": "Review legacy schedule recovery",
+                "schedule": schedule,
+                "form": form,
+                "eligible": check.allowed,
+                "blocked_reason": check.reason,
+                "timing_rows": timing_rows,
+                "timing_basis": timing_basis,
+                "back_url": reverse("attendance:schedule-detail", args=[schedule.pk]),
+            },
+        )
+
+    def get(self, request, pk):
+        schedule = self._get_schedule(pk)
+        return self._render_preview(request, schedule)
+
+    def post(self, request, pk):
+        schedule = self._get_schedule(pk)
+        form = LegacyScheduleRecoveryForm(request.POST)
+        if not form.is_valid():
+            return self._render_preview(request, schedule, form=form)
+        try:
+            from attendance.services.schedule_recovery import recover_legacy_cancelled_schedule
+
+            schedule = recover_legacy_cancelled_schedule(
+                schedule.pk,
+                target_status=form.cleaned_data["target_status"],
+                reason=form.cleaned_data["reason"],
+                actor_user=request.user,
+                ip_address=request.META.get("REMOTE_ADDR"),
+            )
+        except ValidationError as exc:
+            form.add_error(None, exc)
+            return self._render_preview(request, self._get_schedule(pk), form=form)
+        messages.success(
+            request,
+            f"Schedule #{schedule.pk} was explicitly recovered as {schedule.get_status_display()}.",
+        )
+        return redirect("attendance:schedule-detail", pk=schedule.pk)
+
+
+class DeactivationScheduleRecoveryView(ScheduleCancelView):
+    """Explicit, one-schedule recovery using recorded deactivation provenance."""
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_superuser:
+            raise PermissionDenied("Only a superuser may review deactivation schedule recovery.")
+        return super().dispatch(request, *args, **kwargs)
+
+    def _render_preview(self, request, schedule, form=None, check=None):
+        from attendance.services.schedule_recovery import check_deactivation_schedule_recovery
+
+        if check is None:
+            check = check_deactivation_schedule_recovery(schedule)
+        provenance = schedule.deactivation_records.filter(
+            restored_at__isnull=True,
+        ).select_related("operation").order_by(
+            "-operation__deactivated_at", "-operation_id", "-pk",
+        ).first()
+        if form is None and check.allowed:
+            form = DeactivationScheduleRecoveryForm()
+        timing_rows = []
+        timing_basis = ""
+        if check.allowed:
+            snapshot = check.snapshot
+            timing_basis = (
+                "Current Shift timing will be used."
+                if snapshot is not None
+                else "Saved individual timing will be preserved."
+            )
+            timing_rows = [
+                (
+                    "Start",
+                    format_local(snapshot.start, schedule.work_date)
+                    if snapshot is not None else schedule.scheduled_start_display,
+                ),
+                (
+                    "Break start",
+                    format_local(snapshot.break_start, schedule.work_date)
+                    if snapshot is not None and snapshot.break_start
+                    else schedule.scheduled_break_start_display,
+                ),
+                (
+                    "Break end",
+                    format_local(snapshot.break_end, schedule.work_date)
+                    if snapshot is not None and snapshot.break_end
+                    else schedule.scheduled_break_end_display,
+                ),
+                (
+                    "End",
+                    format_local(snapshot.end, schedule.work_date)
+                    if snapshot is not None else schedule.scheduled_end_display,
+                ),
+            ]
+        return render(
+            request,
+            "attendance/schedule_recovery.html",
+            {
+                "page_title": "Review deactivation schedule recovery",
+                "recovery_type": "deactivation",
+                "schedule": schedule,
+                "form": form,
+                "eligible": check.allowed,
+                "blocked_reason": check.reason,
+                "timing_rows": timing_rows,
+                "timing_basis": timing_basis,
+                "previous_status_display": (
+                    dict(EmployeeSchedule.Status.choices).get(provenance.previous_status, "")
+                    if provenance else ""
+                ),
+                "back_url": reverse("attendance:schedule-detail", args=[schedule.pk]),
+            },
+        )
+
+    def get(self, request, pk):
+        schedule = self._get_schedule(pk)
+        return self._render_preview(request, schedule)
+
+    def post(self, request, pk):
+        schedule = self._get_schedule(pk)
+        form = DeactivationScheduleRecoveryForm(request.POST)
+        if not form.is_valid():
+            return self._render_preview(request, schedule, form=form)
+        try:
+            from attendance.services.schedule_recovery import recover_deactivation_cancelled_schedule
+
+            schedule = recover_deactivation_cancelled_schedule(
+                schedule.pk,
+                reason=form.cleaned_data["reason"],
+                actor_user=request.user,
+                ip_address=request.META.get("REMOTE_ADDR"),
+            )
+        except ValidationError as exc:
+            form.add_error(None, ValidationError(exc.messages))
+            return self._render_preview(request, self._get_schedule(pk), form=form)
+        messages.success(
+            request,
+            f"Schedule #{schedule.pk} was explicitly recovered as {schedule.get_status_display()}.",
+        )
         return redirect("attendance:schedule-detail", pk=schedule.pk)
 
 
@@ -1342,9 +1878,9 @@ class AttendancePolicyListView(ModelListView):
     page_description = "Review policy effective periods and verification rules."
     search_fields = ("policy_name", "office__office_name")
     columns = (
-        ("Policy", "policy_name"), ("Office", "office"), ("Effective from", "effective_from"),
+        ("Policy", "policy_name"), ("Office", "office"), ("Shift", "shift"), ("Effective from", "effective_from"),
         ("Effective until", "effective_until"), ("Liveness required", "require_liveness"),
-        ("Absent threshold after scheduled start (min)", "absent_after_minutes"), ("Active", "is_active"),
+        ("Attendance closing", "closing_rule"), ("Active", "is_active"),
     )
     detail_route = "attendance:policy-detail"
     create_route = "attendance:policy-create"
@@ -1356,7 +1892,7 @@ class AttendancePolicyListView(ModelListView):
     date_filter_fields = {"start_date": "effective_from", "end_date": "effective_until"}
 
     def get_queryset(self):
-        return super().get_queryset().select_related("office", "updated_by")
+        return super().get_queryset().select_related("office", "shift", "updated_by")
 
     def get_row_actions(self, item):
         if (
@@ -1379,8 +1915,8 @@ class AttendancePolicyDetailView(ModelDetailView):
     back_route = "attendance:policy-list"
     edit_route = "attendance:policy-update"
     detail_fields = (
-        ("Policy name", "policy_name"), ("Office", "office"),
-        ("Absent threshold after scheduled start (minutes)", "absent_after_minutes"),
+        ("Policy name", "policy_name"), ("Office", "office"), ("Shift", "shift"),
+        ("Attendance closing", "closing_rule"),
         ("Liveness required", "require_liveness"),
         ("Maximum failed attempts", "max_failed_attempts"),
         ("Lockout (minutes)", "failed_attempt_lockout_minutes"),
@@ -1389,7 +1925,7 @@ class AttendancePolicyDetailView(ModelDetailView):
     )
 
     def get_queryset(self):
-        return super().get_queryset().select_related("office", "updated_by")
+        return super().get_queryset().select_related("office", "shift", "updated_by")
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1407,7 +1943,20 @@ class AttendancePolicyDetailView(ModelDetailView):
         return context
 
 
-class AttendancePolicyCreateView(ModelCreateView):
+class AttendancePolicySaveMixin:
+    def form_valid(self, form):
+        try:
+            return super().form_valid(form)
+        except ValidationError as exc:
+            if hasattr(exc, "error_dict"):
+                for field, errors in exc.error_dict.items():
+                    form.add_error(field if field in form.fields else None, errors)
+            else:
+                form.add_error(None, exc)
+            return self.form_invalid(form)
+
+
+class AttendancePolicyCreateView(AttendancePolicySaveMixin, ModelCreateView):
     form_receives_user = True
     model = AttendancePolicy
     form_class = AttendancePolicyForm
@@ -1417,7 +1966,7 @@ class AttendancePolicyCreateView(ModelCreateView):
     list_route = "attendance:policy-list"
 
 
-class AttendancePolicyUpdateView(ModelUpdateView):
+class AttendancePolicyUpdateView(AttendancePolicySaveMixin, ModelUpdateView):
     form_receives_user = True
     model = AttendancePolicy
     form_class = AttendancePolicyForm
@@ -1425,7 +1974,7 @@ class AttendancePolicyUpdateView(ModelUpdateView):
     page_title = "Edit Attendance Policy"
     back_route = "attendance:policy-list"
     detail_route = "attendance:policy-detail"
-    queryset = AttendancePolicy.objects.select_related("office", "updated_by")
+    queryset = AttendancePolicy.objects.select_related("office", "shift", "updated_by")
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -2051,49 +2600,6 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         return super().dispatch(request, *args, **kwargs)
 
     @staticmethod
-    def _attendance_policy(office, on_date):
-        """
-        Get the active attendance policy for a specific office and date.
-
-        An office-specific policy takes precedence over the
-        institution-wide default policy.
-        Returns None when no applicable policy exists.
-        """
-        from django.db.models import Q
-        from .models import AttendancePolicy
-
-        applicable_policies = (
-            AttendancePolicy.objects.filter(
-                is_active=True,
-                effective_from__lte=on_date,
-            )
-            .filter(
-                Q(effective_until__isnull=True)
-                | Q(effective_until__gte=on_date)
-            )
-        )
-
-        # Prefer the policy configured specifically for this office.
-        office_policy = (
-            applicable_policies
-            .filter(office_id=office.pk)
-            .order_by("-effective_from", "-pk")
-            .first()
-        )
-
-        if office_policy is not None:
-            return office_policy
-
-        # If no office-specific policy applies, use the
-        # institution-wide default, where office is NULL.
-        return (
-            applicable_policies
-            .filter(office__isnull=True)
-            .order_by("-effective_from", "-pk")
-            .first()
-        )
-
-    @staticmethod
     def _json_error(message, status, *, stage="attendance", **extra):
         return JsonResponse(
             {
@@ -2160,7 +2666,8 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                 employee_assignment__employee=employee,
                 work_date=today,
             )
-            .select_related("shift__office", "cancelled_by_holiday", "employee_assignment__position__office")
+            .select_related("shift__office", "cancelled_by_holiday", "employee_assignment__position__office",
+                            "attendance_record__attendance_policy")
         )
 
         if schedules_today.exists():
@@ -2179,14 +2686,21 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                         f"not this device's office ({device.office.office_name})."
                     )
                 opens = sched.scheduled_start_at - timedelta(minutes=sched.effective_early_checkin_minutes)
-                closes = sched.scheduled_end_at + timedelta(minutes=CHECKOUT_GRACE_MINUTES)
+                try:
+                    policy = attendance_policy_for_schedule(sched, getattr(sched, "attendance_record", None))
+                except AmbiguousAttendancePolicy as exc:
+                    return str(exc)
+                closes = attendance_closing_at(sched.scheduled_end_at, sched.shift.office, policy)
+                tz = office_timezone(sched.shift.office)
                 if now < opens:
-                    local_start = timezone.localtime(sched.scheduled_start_at).strftime("%H:%M")
-                    local_open = timezone.localtime(opens).strftime("%H:%M")
+                    local_start = timezone.localtime(sched.scheduled_start_at, timezone=tz).strftime("%H:%M")
+                    local_open = timezone.localtime(opens, timezone=tz).strftime("%H:%M")
                     return f"Shift starts at {local_start}. Check-in window opens at {local_open}."
-                if now > closes:
-                    local_end = timezone.localtime(sched.scheduled_end_at).strftime("%H:%M")
-                    return f"Shift attendance window closed at {local_end}."
+                if closes is None:
+                    return "No configured attendance closing policy applies to this shift and work date."
+                if now >= closes:
+                    last_scan = timezone.localtime(closes, timezone=tz).strftime("%Y-%m-%d %H:%M:%S %Z")
+                    return f"Attendance closed at {last_scan}."
 
         # No usable published schedule for today. Check whether the employee has
         # an active assignment at this device's office at all.
@@ -2301,8 +2815,6 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             )
             return self._json_error("This attendance device is inactive.", 409, stage="device")
 
-        # Policy is known from the selected device and server date; use it to decide whether PAD is mandatory.
-        policy = self._attendance_policy(attendance_scope.office, today)
         templates = FaceTemplate.objects.filter(
             status=FaceTemplate.Status.ACTIVE,
             encrypted_template__isnull=False,
@@ -2422,7 +2934,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                 stage="employee",
             )
 
-        policy = policy_for(attendance_scope.office, today)
+        today = timezone.localdate(now, timezone=office_timezone(attendance_scope.office))
 
         if getattr(self, "mobile_mode", False):
             liveness_result = result.get("liveness_result", FaceVerificationLog.LivenessResult.NOT_CHECKED)
@@ -2453,7 +2965,21 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                 else "Dynamic field location recorded."
             )
 
-        open_sessions, completed_schedules = schedule_candidates(employee, attendance_scope, now)
+        try:
+            open_sessions, completed_schedules = schedule_candidates(employee, attendance_scope, now)
+        except EventRejected as exc:
+            log = self._save_verification(
+                device=device,
+                occurred_at=now,
+                event_type=FaceVerificationLog.EventType.OTHER,
+                match_result=FaceVerificationLog.MatchResult.MATCHED,
+                liveness_result=result.get("liveness_result", FaceVerificationLog.LivenessResult.NOT_CHECKED),
+                liveness_score=result.get("liveness_score"),
+                match_score=score,
+                employee=employee,
+                failure_reason=exc.message,
+            )
+            return self._json_error(exc.message, exc.status, stage=exc.stage, verification_id=log.pk)
         if not open_sessions:
             if completed_schedules:
                 duplicate_log = self._save_verification(
@@ -2548,8 +3074,6 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             )
 
         schedule, record = open_sessions[0]
-        if record is not None and record.attendance_policy_id:
-            policy = record.attendance_policy  # history keeps the policy it started under
         log_type = next_event_type(record) if record is not None else CHECK_IN
         log_type = log_type if log_type in FaceVerificationLog.EventType.values else FaceVerificationLog.EventType.OTHER
 
@@ -2578,7 +3102,11 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
 
         try:
             # Pre-flight check so policy/window rejections never wait on a lock.
-            decide_next_event(schedule, record, now, policy)
+            policy = attendance_policy_for_schedule(schedule, record)
+            requested_action = request.POST.get("attendance_action")
+            preflight_event = decide_next_event(schedule, record, now, policy, requested_action=requested_action)
+        except AmbiguousAttendancePolicy as exc:
+            return reject(EventRejected("policy", str(exc)))
         except EventRejected as rejection:
             return reject(rejection)
 
@@ -2650,15 +3178,35 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         expected_event_type = ""
         try:
             with transaction.atomic():
-                locked_schedule = EmployeeSchedule.objects.select_for_update().select_related(
-                    "employee_assignment", "employee_assignment__employee", "shift"
-                ).get(pk=schedule.pk)
+                if connection.vendor == "sqlite":
+                    EmployeeSchedule.objects.filter(pk__isnull=True).update(status=F("status"))
+                employee_lock = {"no_key": True} if connection.vendor == "postgresql" else {}
+                Employee.objects.select_for_update(**employee_lock).get(pk=employee.pk)
+                locked_schedule = EmployeeSchedule.objects.select_for_update().get(pk=schedule.pk)
                 record = AttendanceRecord.objects.select_for_update().filter(schedule=locked_schedule).first()
                 try:
                     # Authoritative decision under the lock: a concurrent request may have
                     # stored an event after the pre-flight check above.
-                    event_type = decide_next_event(locked_schedule, record, now, policy)
+                    if not EmployeeSchedule.objects.filter(
+                        schedule_attendance_eligibility(),
+                        pk=locked_schedule.pk,
+                        status=EmployeeSchedule.Status.SCHEDULED,
+                        employee_assignment__employee=employee,
+                        shift__office_id=attendance_scope.office_id,
+                    ).exists():
+                        raise EventRejected("schedule", "This schedule is no longer eligible for attendance at this office.")
+                    policy = attendance_policy_for_schedule(locked_schedule, record)
+                    event_type = decide_next_event(
+                        locked_schedule, record, now, policy, requested_action=requested_action,
+                    )
+                    closes = attendance_closing_at(locked_schedule.scheduled_end_at, locked_schedule.shift.office, policy)
+                    if timezone.now() >= closes:
+                        raise EventRejected("schedule", "The operational window for this schedule has ended.")
+                    if event_type != preflight_event:
+                        raise EventRejected("duplicate", "Attendance changed during verification. Scan again.")
                     expected_event_type = event_type
+                except AmbiguousAttendancePolicy as exc:
+                    rejection = EventRejected("policy", str(exc))
                 except EventRejected as exc:
                     rejection = exc
                 else:
@@ -2841,11 +3389,16 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             break_warning = " (Break time is over)"
 
         state = session_state(record)
+        facts = attendance_facts(record)
+        missing_warning = (
+            " Missing required events: " + ", ".join(facts.missing) + "."
+            if record.is_incomplete and facts.missing else ""
+        )
         return JsonResponse(
             {
                 "ok": True,
                 "stage": "attendance",
-                "message": f"{LABELS[event_type]} recorded successfully.{break_warning}"
+                "message": f"{LABELS[event_type]} recorded successfully.{break_warning}{missing_warning}"
                 + ("" if state.next_type is None else f" Next action: {state.next_label}."),
                 "action": event_type,
                 "action_label": LABELS[event_type],
@@ -2856,11 +3409,13 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                 "employee_id": employee.employee_id,
                 "employee_name": employee.full_name,
                 "attendance_status": record.completeness_label,
-                "check_in": timezone.localtime(record.first_check_in_at).isoformat(),
+                "check_in": (
+                    timezone.localtime(record.first_check_in_at).isoformat() if record.first_check_in_at else None
+                ),
                 "check_out": (
                     timezone.localtime(record.last_check_out_at).isoformat() if record.last_check_out_at else None
                 ),
-                "total_work_minutes": record.total_work_minutes if state.complete else None,
+                "total_work_minutes": facts.final_minutes,
                 "server_time": timezone.localtime(now).isoformat(),
                 "verification_id": log.pk,
             },
@@ -3038,13 +3593,13 @@ class AttendanceRecordListView(ModelListView):
         ("Scheduled start", "schedule__scheduled_start_at"), ("Scheduled end", "schedule__scheduled_end_at"),
         ("Check-in", "first_check_in_at"), ("Check-out", "last_check_out_at"),
         ("Late (min)", "late_minutes"), ("Status", "completeness_label"),
+        ("Missing events / evidence", "missing_event_details"), ("Work duration", "work_duration_label"),
     )
     detail_route = "attendance:record-detail"
     filters = (
         ("office_id", "schedule__shift__office_id", "Office", lambda: Office.objects.order_by("office_name").values_list("id", "office_name")),
         ("department_id", "schedule__employee_assignment__position__department_id", "Department", lambda: Department.objects.order_by("department_name").values_list("id", "department_name")),
         ("employee_id", "schedule__employee_assignment__employee_id", "Employee", lambda: Employee.objects.order_by("employee_id").values_list("id", "employee_id")),
-        ("incomplete", "is_incomplete", "Completeness", (("True", "Incomplete only"), ("False", "Complete only"))),
     )
     date_filter_fields = {"start_date": "schedule__work_date", "end_date": "schedule__work_date"}
 
@@ -3063,22 +3618,32 @@ class AttendanceRecordListView(ModelListView):
         status_value = self.request.GET.get("status", "")
         if status_value == AttendanceRecord.Status.PRESENT:
             queryset = queryset.filter(first_check_in_at__isnull=False).exclude(status=AttendanceRecord.Status.ON_LEAVE)
+        elif status_value == AttendanceRecord.BUSINESS_TRIP:
+            queryset = queryset.filter(business_trip_request__isnull=False)
         elif status_value:
-            queryset = queryset.filter(status=status_value) if status_value in AttendanceRecord.Status.values else queryset.none()
+            queryset = queryset.filter(attendance_indicator_filter(status_value)) if status_value in dict(AttendanceRecord.REPORT_STATUS_CHOICES) else queryset.none()
+        incomplete = self.request.GET.get("incomplete")
+        if incomplete == "True":
+            queryset = queryset.filter(status=AttendanceRecord.Status.INCOMPLETE)
+        elif incomplete == "False":
+            queryset = queryset.exclude(status=AttendanceRecord.Status.INCOMPLETE)
         return queryset
 
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        from core.permissions import is_employee_group_user
-
-        if not is_employee_group_user(self.request.user):
-            context["filter_controls"].insert(0, {
-                "name": "status",
-                "label": "Status",
-                "value": self.request.GET.get("status", ""),
-                "choices": AttendanceRecord.Status.choices,
-            })
+        context["filter_controls"].insert(0, {
+            "name": "status",
+            "label": "Status",
+            "value": self.request.GET.get("status", ""),
+            "choices": AttendanceRecord.REPORT_STATUS_CHOICES,
+        })
+        context["filter_controls"].append({
+            "name": "incomplete",
+            "label": "Completeness",
+            "value": self.request.GET.get("incomplete", ""),
+            "choices": (("True", "Incomplete only"), ("False", "Exclude incomplete")),
+        })
         return context
 
 
@@ -3094,6 +3659,8 @@ class TodayAttendanceListView(AttendanceRecordListView):
         ("Check-out Time", "check_out"),
         ("Late Minutes", "late_minutes"),
         ("Attendance Status", "completeness_label"),
+        ("Missing events / evidence", "missing_event_details"),
+        ("Work duration", "work_duration_label"),
     )
 
     def get_queryset(self):
@@ -3124,6 +3691,8 @@ class TodayAttendanceListView(AttendanceRecordListView):
                         display_time(record.last_check_out_at),
                         record.late_minutes,
                         record.completeness_label,
+                        record.missing_event_details,
+                        record.work_duration_label,
                     ],
                     "url": reverse("attendance:record-detail", args=[record.pk]),
                 }
@@ -3156,6 +3725,8 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             data["start_date"] = default_start.isoformat()
         if "end_date" not in data and default_end:
             data["end_date"] = default_end.isoformat()
+        if not data.get("status") and data.get("present") == "true":
+            data["status"] = AttendanceReportFilterForm.CHECKED_IN
         form = AttendanceReportFilterForm(data, user=self.request.user)
         if "employee" in form.fields:
             historical_ids = _scope_attendance_record_queryset(
@@ -3195,41 +3766,39 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             records = records.filter(
                 schedule__employee_assignment__employee=filters["employee"]
             )
-        if filters.get("status"):
-            records = records.filter(status=filters["status"])
-        elif self.request.GET.get("present") == "true":
+        if filters.get("status") == AttendanceRecord.BUSINESS_TRIP:
+            records = records.filter(business_trip_request__isnull=False)
+        elif filters.get("status") in (AttendanceReportFilterForm.CHECKED_IN, AttendanceRecord.Status.PRESENT):
             records = records.filter(first_check_in_at__isnull=False).exclude(status=AttendanceRecord.Status.ON_LEAVE)
+        elif filters.get("status"):
+            records = records.filter(attendance_indicator_filter(filters["status"]))
         return records
 
     @staticmethod
     def detail_row(record):
         employee = record.schedule.employee_assignment.employee
         office = record.schedule.shift.office
-        event_times = {
-            event_type: record.events.filter(event_type=event_type)
-            .order_by("occurred_at")
-            .values_list("occurred_at", flat=True)
-            .first()
-            for event_type in (
-                AttendanceEvent.EventType.CHECK_IN,
-                AttendanceEvent.EventType.BREAK_START,
-                AttendanceEvent.EventType.BREAK_END,
-                AttendanceEvent.EventType.CHECK_OUT,
-            )
-        }
+        event_times = {kind: event.occurred_at for kind, event in recorded_events(record).items()}
         return (
             record.schedule.work_date,
             employee.employee_id,
             employee.full_name,
             office.office_code,
             office.office_name,
-            event_times[AttendanceEvent.EventType.CHECK_IN],
-            event_times[AttendanceEvent.EventType.BREAK_START],
-            event_times[AttendanceEvent.EventType.BREAK_END],
-            event_times[AttendanceEvent.EventType.CHECK_OUT],
-            record.total_work_minutes,
+            event_times.get(AttendanceEvent.EventType.CHECK_IN, record.first_check_in_at),
+            event_times.get(AttendanceEvent.EventType.BREAK_START),
+            event_times.get(AttendanceEvent.EventType.BREAK_END),
+            event_times.get(AttendanceEvent.EventType.CHECK_OUT, record.last_check_out_at),
+            record.punch_facts.final_minutes,
             record.late_minutes,
             record.completeness_label,
+            record.early_leave_minutes,
+            record.event_completeness_label,
+            record.missing_event_details,
+            record.work_duration_label,
+            (record.schedule.scheduled_work_minutes
+             if record.schedule.scheduled_work_minutes is not None else "Unavailable"),
+            record.duration_difference_label,
         )
 
     def get_aggregate_rows(self, records):
@@ -3242,14 +3811,16 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             ).annotate(
                 record_count=Count("pk"),
                 present_count=Count("pk", filter=present),
-                late_count=Count("pk", filter=Q(status=AttendanceRecord.Status.LATE)),
+                late_count=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.Status.LATE)),
+                early_count=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.EARLY_DEPARTURE)),
                 absent_count=Count("pk", filter=Q(status=AttendanceRecord.Status.ABSENT)),
                 leave_count=Count("pk", filter=Q(status=AttendanceRecord.Status.ON_LEAVE)),
                 incomplete_count=Count("pk", filter=Q(status=AttendanceRecord.Status.INCOMPLETE)),
                 total_work_minutes=Sum("total_work_minutes", filter=worked),
+                trip_count=Count("pk", filter=Q(business_trip_request__isnull=False)),
             ).order_by("schedule__shift__office__office_name")
             return (
-                ("Office code", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Work minutes"),
+                ("Office code", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Work minutes", "Business Trip", "Early Departure"),
                 [
                     (
                         item["schedule__shift__office__office_code"],
@@ -3261,6 +3832,8 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                         item["leave_count"],
                         item["incomplete_count"],
                         item["total_work_minutes"] or 0,
+                        item["trip_count"],
+                        item["early_count"],
                     )
                     for item in aggregates
                 ],
@@ -3272,16 +3845,18 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         ).annotate(
             record_count=Count("pk"),
             present_count=Count("pk", filter=present),
-            late_count=Count("pk", filter=Q(status=AttendanceRecord.Status.LATE)),
+            late_count=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.Status.LATE)),
+            early_count=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.EARLY_DEPARTURE)),
             absent_count=Count("pk", filter=Q(status=AttendanceRecord.Status.ABSENT)),
             leave_count=Count("pk", filter=Q(status=AttendanceRecord.Status.ON_LEAVE)),
             incomplete_count=Count("pk", filter=Q(status=AttendanceRecord.Status.INCOMPLETE)),
             total_work_minutes=Sum("total_work_minutes", filter=worked),
+            trip_count=Count("pk", filter=Q(business_trip_request__isnull=False)),
         ).order_by(
             "schedule__employee_assignment__employee__employee_id"
         )
         return (
-            ("Employee code", "Employee", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Work minutes"),
+            ("Employee code", "Employee", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Work minutes", "Business Trip", "Early Departure"),
             [
                 (
                     item["schedule__employee_assignment__employee__employee_id"],
@@ -3294,6 +3869,8 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                     item["leave_count"],
                     item["incomplete_count"],
                     item["total_work_minutes"] or 0,
+                    item["trip_count"],
+                    item["early_count"],
                 )
                 for item in aggregates
             ],
@@ -3336,7 +3913,9 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         for key, label in (("office", "Office"), ("department", "Department"), ("employee", "Employee"), ("status", "Status")):
             value = cleaned.get(key)
             if value:
-                parts.append(f"{label}: {getattr(value, 'get_status_display', lambda: value)() if key == 'status' else value}")
+                if key == "status":
+                    value = dict(form.fields["status"].choices).get(value, value)
+                parts.append(f"{label}: {value}")
         parts.append(f"Authorized scope applied: yes")
         return parts
 
@@ -3440,8 +4019,14 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             headers = (
                 "Work date", "Employee code", "Employee", "Office code", "Office",
                 "Check-in", "Break Out", "Break In", "Check-out",
-                "Work minutes", "Late minutes", "Status",
+                "Work minutes", "Late minutes", "Status", "Early minutes", "Required events", "Missing events / evidence",
+                "Duration calculation", "Expected minutes", "Duration difference",
             )
+            records = records.prefetch_related(Prefetch(
+                "events",
+                queryset=AttendanceEvent.objects.filter(event_type__in=SEQUENCE).order_by("occurred_at", "pk"),
+                to_attr="report_punches",
+            ))
             rows = [self.detail_row(record) for record in records]
         export = request.GET.get("export")
         if export == "csv":
@@ -3479,10 +4064,12 @@ class AttendanceRecordDetailView(ModelDetailView):
         ("Scheduled start", "schedule__scheduled_start_at"),
         ("Scheduled end", "schedule__scheduled_end_at"),
         ("First check-in", "first_check_in_at"), ("Last check-out", "last_check_out_at"),
-        ("Total work (minutes)", "total_work_minutes"), ("Late (minutes)", "late_minutes"),
+        ("Working duration", "work_duration_label"), ("Late (minutes)", "late_minutes"),
         ("Early leave (minutes)", "early_leave_minutes"),
         ("Approved overtime (minutes)", "approved_overtime_minutes"),
-        ("Status", "completeness_label"), ("Leave type code", "leave_type_code"), ("Remarks", "remarks"),
+        ("Status", "completeness_label"), ("Required events", "event_completeness_label"),
+        ("Missing events / evidence", "missing_event_details"), ("Review", "get_review_status_display"),
+        ("Duration difference", "duration_difference_label"), ("Leave type code", "leave_type_code"), ("Remarks", "remarks"),
     )
 
     def get_queryset(self):

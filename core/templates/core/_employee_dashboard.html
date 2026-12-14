@@ -69,9 +69,12 @@
                                 {% if today_record %}
                                     {% with s=today_record.status %}
                                         <span class="nd-status {% if 'present' in s or 'on time' in s %}nd-status-present{% elif 'late' in s %}nd-status-late{% elif 'absent' in s %}nd-status-absent{% else %}nd-status-other{% endif %}">
-                                            {{ today_record.attendance_status_label }}
+                                            {{ today_record.completeness_label }}{% if today_record.missing_event_details %} ? {{ today_record.missing_event_details }}{% endif %}
                                         </span>
                                     {% endwith %}
+                                    {% if today_record.first_check_in_at %}
+                                        <div class="emp-metric-subtext">{{ today_record.work_duration_label }}{% if today_record.duration_difference_label %} &middot; {{ today_record.duration_difference_label }}{% endif %}</div>
+                                    {% endif %}
                                 {% else %}
                                     <span class="nd-status nd-status-other">Not Recorded</span>
                                 {% endif %}
@@ -121,13 +124,16 @@
                         <div>
                             <span class="emp-metric-label">This Month Attendance</span>
                             <div class="emp-metric-value text-dark mt-1">
-                                {{ month_checked_in }} <span class="small text-muted fw-normal">/ {{ month_total }} days</span>
+                                {{ month_checked_in }} <span class="small text-muted fw-normal">/ {{ month_total }} records</span>
                             </div>
                             <span class="emp-metric-subtext">
-                                {% if month_on_leave %}{{ month_on_leave }} on leave · {% endif %}
+                                {% if month_on_leave %}<span class="me-2">{{ month_on_leave }} on leave</span>{% endif %}
+                                {% if month_absent %}<span class="me-2">{{ month_absent }} absent</span>{% endif %}
+                                {% if month_incomplete %}<span class="me-2">{{ month_incomplete }} incomplete</span>{% endif %}
+                                {% if month_early_count %}<span class="me-2">{{ month_early_count }} early departure</span>{% endif %}
                                 {% if month_late_count > 0 %}
                                     <span class="text-warning-emphasis"><i class="bi bi-clock me-1"></i>{{ month_late_count }} late</span>
-                                {% else %}
+                                {% elif not month_absent and not month_incomplete and not month_early_count %}
                                     <span class="text-success"><i class="bi bi-check-circle me-1"></i>On track</span>
                                 {% endif %}
                             </span>

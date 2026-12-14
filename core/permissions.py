@@ -98,10 +98,10 @@ STAFF_HR_GROUP = "Staff HR"
 IT_ADMIN_GROUP = "IT Admin"
 
 
-def effective_primary_assignments():
+def effective_primary_assignments(*, on_date=None):
     from employees.models import EmployeeAssignment
 
-    today = timezone.localdate()
+    today = on_date or timezone.localdate()
     return (
         EmployeeAssignment.objects.filter(
             is_primary=True,
@@ -112,12 +112,12 @@ def effective_primary_assignments():
     )
 
 
-def current_primary_assignment(employee):
+def current_primary_assignment(employee, *, on_date=None):
     """Resolve exactly one currently valid primary assignment, or None."""
     if employee is None:
         return None
     candidates = list(
-        effective_primary_assignments().filter(employee=employee)
+        effective_primary_assignments(on_date=on_date).filter(employee=employee)
         .select_related("position__office", "position__department")
     )
     if len(candidates) != 1:
@@ -173,7 +173,7 @@ def resolve_xefe_assignment(user):
     return assignment
 
 
-def staff_hr_scope(user):
+def staff_hr_scope(user, *, on_date=None):
     """Resolve Staff HR's branch and explain an unresolved configuration."""
     if not user_has_exact_group(user, STAFF_HR_GROUP):
         return None, "Assign the account to the exact Staff HR group if it is intended for Staff HR."
@@ -188,13 +188,13 @@ def staff_hr_scope(user):
 
     if employee.employment_status != Employee.EmploymentStatus.ACTIVE:
         return None, "The linked employee profile is inactive. Ask an administrator to review its employment status."
+    today = on_date or timezone.localdate()
     candidates = list(
-        effective_primary_assignments().filter(employee=employee).select_related("position__office")[:2]
+        effective_primary_assignments(on_date=today).filter(employee=employee).select_related("position__office")[:2]
     )
     if len(candidates) > 1:
         return None, "Multiple current primary assignments overlap. Ask an administrator to correct the assignment dates."
     if not candidates:
-        today = timezone.localdate()
         if employee.contract_end_date and employee.contract_end_date < today:
             return None, "The linked employee contract has expired. Ask an administrator to review the contract dates."
         primary = EmployeeAssignment.objects.filter(employee=employee, is_primary=True)
@@ -209,8 +209,8 @@ def staff_hr_scope(user):
     return office, None
 
 
-def resolve_staff_hr_office(user):
-    return staff_hr_scope(user)[0]
+def resolve_staff_hr_office(user, *, on_date=None):
+    return staff_hr_scope(user, on_date=on_date)[0]
 
 
 def _normalized_group_names(user):

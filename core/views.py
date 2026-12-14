@@ -1,5 +1,6 @@
 ﻿from django.contrib.auth.decorators import login_required
-from django.db.models import Q, Sum
+from django.db.models import Count, Q, Sum
+from attendance.services.workflow import attendance_indicator_filter
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -31,6 +32,26 @@ def _mobile_context(request):
     }
 
 
+def _employee_attendance_month(employee, today):
+    records = AttendanceRecord.objects.filter(
+        schedule__employee_assignment__employee=employee,
+        schedule__work_date__range=(today.replace(day=1), today),
+    )
+    on_leave = Q(status=AttendanceRecord.Status.ON_LEAVE)
+    worked = ~on_leave
+    return records.aggregate(
+        month_total=Count("pk", filter=worked),
+        month_on_leave=Count("pk", filter=on_leave),
+        month_checked_in=Count("pk", filter=worked & Q(first_check_in_at__isnull=False)),
+        month_checked_out=Count("pk", filter=worked & Q(last_check_out_at__isnull=False)),
+        month_late_count=Count("pk", filter=worked & attendance_indicator_filter(AttendanceRecord.Status.LATE)),
+        month_early_count=Count("pk", filter=worked & attendance_indicator_filter(AttendanceRecord.EARLY_DEPARTURE)),
+        month_late_minutes=Sum("late_minutes", filter=worked, default=0),
+        month_absent=Count("pk", filter=Q(status=AttendanceRecord.Status.ABSENT)),
+        month_incomplete=Count("pk", filter=Q(status=AttendanceRecord.Status.INCOMPLETE)),
+    )
+
+
 @mobile_employee_required
 def mobile_home(request):
     """Employee mobile entry: reuses the existing Employee dashboard body."""
@@ -42,10 +63,7 @@ def mobile_home(request):
     assignment, assignment_ambiguous = _resolve_valid_primary_assignment(employee, today)
 
     today_record = None
-    month_total = 0
-    month_on_leave = 0
-    month_checked_in = 0
-    month_late_count = 0
+    month_attendance = {}
     try:
         today_record = (
             AttendanceRecord.objects.filter(
@@ -56,19 +74,11 @@ def mobile_home(request):
             .order_by("-id")
             .first()
         )
-        month_start = today.replace(day=1)
-        month_qs = AttendanceRecord.objects.filter(
-            schedule__employee_assignment__employee=employee,
-            schedule__work_date__gte=month_start,
-            schedule__work_date__lte=today,
-        )
-        month_on_leave = month_qs.filter(status=AttendanceRecord.Status.ON_LEAVE).count()
-        month_qs = month_qs.exclude(status=AttendanceRecord.Status.ON_LEAVE)
-        month_total = month_qs.count()
-        month_checked_in = month_qs.exclude(first_check_in_at__isnull=True).count()
-        month_late_count = month_qs.filter(late_minutes__gt=0).count()
+        month_attendance = _employee_attendance_month(employee, today)
     except Exception:
-        pass
+        attendance_supported = False
+    else:
+        attendance_supported = True
 
     personal_requests = (
         EmployeeRequest.objects.filter(employee_assignment__employee=employee)
@@ -101,12 +111,8 @@ def mobile_home(request):
         "assignment": assignment,
         "assignment_ambiguous": assignment_ambiguous,
         "today_record": today_record,
-        "month_total": month_total,
-        "month_on_leave": month_on_leave,
-        "month_checked_in": month_checked_in,
-        "month_late_count": month_late_count,
-        "month_late_minutes": 0,
-        "attendance_supported": True,
+        **month_attendance,
+        "attendance_supported": attendance_supported,
         "pending_requests_count": pending_requests_count,
         "under_review_count": under_review_count,
         "approved_requests_count": approved_requests_count,
@@ -235,12 +241,7 @@ def _employee_dashboard(request):
     assignment, assignment_ambiguous = _resolve_valid_primary_assignment(employee, today)
 
     today_record = None
-    month_total = 0
-    month_on_leave = 0
-    month_checked_in = 0
-    month_checked_out = 0
-    month_late_count = 0
-    month_late_minutes = 0
+    month_attendance = {}
     attendance_supported = True
     try:
         today_record = (
@@ -252,19 +253,7 @@ def _employee_dashboard(request):
             .order_by("-id")
             .first()
         )
-        month_start = today.replace(day=1)
-        month_qs = AttendanceRecord.objects.filter(
-            schedule__employee_assignment__employee=employee,
-            schedule__work_date__gte=month_start,
-            schedule__work_date__lte=today,
-        )
-        month_on_leave = month_qs.filter(status=AttendanceRecord.Status.ON_LEAVE).count()
-        month_qs = month_qs.exclude(status=AttendanceRecord.Status.ON_LEAVE)
-        month_total = month_qs.count()
-        month_checked_in = month_qs.exclude(first_check_in_at__isnull=True).count()
-        month_checked_out = month_qs.filter(last_check_out_at__isnull=False).count()
-        month_late_count = month_qs.filter(late_minutes__gt=0).count()
-        month_late_minutes = month_qs.aggregate(total=Sum("late_minutes"))["total"] or 0
+        month_attendance = _employee_attendance_month(employee, today)
     except Exception:
         attendance_supported = False
 
@@ -298,12 +287,7 @@ def _employee_dashboard(request):
         "assignment": assignment,
         "assignment_ambiguous": assignment_ambiguous,
         "today_record": today_record,
-        "month_total": month_total,
-        "month_on_leave": month_on_leave,
-        "month_checked_in": month_checked_in,
-        "month_checked_out": month_checked_out,
-        "month_late_count": month_late_count,
-        "month_late_minutes": month_late_minutes,
+        **month_attendance,
         "attendance_supported": attendance_supported,
         "pending_requests_count": pending_requests_count,
         "under_review_count": under_review_count,

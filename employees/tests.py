@@ -3,9 +3,11 @@ import shutil
 import tempfile
 from datetime import date, timedelta
 from io import BytesIO
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
+from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
@@ -414,6 +416,8 @@ class EmployeePageTests(TestCase):
             reverse("employees:assignment-create"),
             {
                 "employee": employee.pk,
+                "office": office.pk,
+                "department": "",
                 "position": position.pk,
                 "assignment_type": EmployeeAssignment.AssignmentType.PRIMARY,
                 "start_date": "2025-01-01",
@@ -786,15 +790,65 @@ class AddEditEmployeeTests(EmployeeFormTestCase):
         self.client.post(reverse("employees:employee-create"), self.payload(employee_id="EMP-502"))
         employee = Employee.objects.get(employee_id="EMP-502")
         self.assertTrue(employee.assignments.filter(is_primary=True, position=self.position).exists())
+        transfer_date = timezone.localdate() + timedelta(days=1)
         response = self.client.post(reverse("employees:employee-update", args=[employee.pk]), self.payload(
             employee_id="EMP-502", office=self.other_office.pk, position=self.other_position.pk,
-            assignment_start_date="2025-06-01",
+            assignment_start_date=transfer_date.isoformat(),
+        ))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("confirm_assignment_transition", response.context["form"].errors)
+        response = self.client.post(reverse("employees:employee-update", args=[employee.pk]), self.payload(
+            employee_id="EMP-502", office=self.other_office.pk, position=self.other_position.pk,
+            assignment_start_date=transfer_date.isoformat(), confirm_assignment_transition="on",
         ))
         self.assertEqual(response.status_code, 302)
         open_primary = employee.assignments.filter(is_primary=True, end_date__isnull=True)
         self.assertEqual(open_primary.count(), 1)
         self.assertEqual(open_primary.get().position, self.other_position)
-        self.assertEqual(employee.assignments.get(position=self.position).end_date, date(2025, 5, 31))
+        self.assertEqual(
+            employee.assignments.get(position=self.position).end_date,
+            transfer_date - timedelta(days=1),
+        )
+
+    def test_assignment_validation_error_is_mapped_and_transfer_rolls_back(self):
+        employee = self.make_employee(employee_id="EMP-505", full_name="Original Name")
+        old_assignment = EmployeeAssignment.objects.create(
+            employee=employee,
+            position=self.position,
+            start_date=timezone.localdate() - timedelta(days=30),
+            is_primary=True,
+        )
+        original_full_clean = EmployeeAssignment.full_clean
+
+        def reject_proposed_assignment(assignment, *args, **kwargs):
+            if (
+                assignment.pk is None
+                and assignment.employee_id == employee.pk
+                and assignment.position_id == self.other_position.pk
+            ):
+                raise ValidationError({"start_date": "Synthetic assignment validation failure."})
+            return original_full_clean(assignment, *args, **kwargs)
+
+        with patch.object(EmployeeAssignment, "full_clean", reject_proposed_assignment):
+            response = self.client.post(
+                reverse("employees:employee-update", args=[employee.pk]),
+                self.payload(
+                    employee_id=employee.employee_id,
+                    full_name="Submitted Name",
+                    office=self.other_office.pk,
+                    position=self.other_position.pk,
+                    assignment_start_date=(timezone.localdate() + timedelta(days=1)).isoformat(),
+                    confirm_assignment_transition="on",
+                ),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("assignment_start_date", response.context["form"].errors)
+        employee.refresh_from_db()
+        old_assignment.refresh_from_db()
+        self.assertEqual(employee.full_name, "Original Name")
+        self.assertIsNone(old_assignment.end_date)
+        self.assertFalse(employee.assignments.filter(position=self.other_position).exists())
 
     def test_position_must_belong_to_selected_office(self):
         response = self.client.post(reverse("employees:employee-create"), self.payload(

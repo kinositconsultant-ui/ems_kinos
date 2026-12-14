@@ -11,6 +11,10 @@
     <div class="row justify-content-center">
         <div class="col-12 col-xl-10">
             <form method="post" novalidate id="shift-form">{% csrf_token %}
+                {% if schedule_preview_token %}
+                    <input type="hidden" name="schedule_preview_token" value="{{ schedule_preview_token }}">
+                    {% include "attendance/_schedule_timing_plan.html" %}
+                {% endif %}
                 {% if form.non_field_errors %}
                     <div class="alert alert-danger shadow-sm" role="alert">
                         <i class="bi bi-exclamation-triangle-fill me-2"></i>{{ form.non_field_errors }}
@@ -272,6 +276,14 @@
                     </div>
                 </section>
 
+                {% if object.pk %}
+                    <div class="mb-3">
+                        {{ form.effective_work_date.label_tag }}
+                        {{ form.effective_work_date }}
+                        <div class="form-text">{{ form.effective_work_date.help_text }}</div>
+                        {% for error in form.effective_work_date.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
+                    </div>
+                {% endif %}
                 <!-- Footer buttons -->
                 <div class="card border-0 shadow-sm mb-4">
                     <div class="card-body px-4 py-3 d-flex justify-content-end gap-2">
@@ -279,7 +291,7 @@
                         {% if show_preview %}
                             <button class="btn btn-outline-primary" type="submit" name="action" value="preview">Preview summary</button>
                         {% endif %}
-                        <button class="btn btn-primary" type="submit" name="action" value="save">Save Shift</button>
+                        <button class="btn btn-primary" type="submit" name="action" value="save">{% if schedule_preview_token %}Confirm Shift update{% else %}Save Shift{% endif %}</button>
                     </div>
                 </div>
             </form>

@@ -49,6 +49,9 @@
                                             <i class="bi bi-info-circle me-1" aria-hidden="true"></i>Spouse details are hidden for this marital status. Saved spouse information is kept (it is not deleted) and any unsaved spouse entries are ignored.
                                         </div>
                                     {% endif %}
+                                    {% if section.key == "assignment" and form.assignment_transition_preview %}
+                                        <div class="alert alert-warning py-2" role="status">{{ form.assignment_transition_preview }}</div>
+                                    {% endif %}
                                     <div class="row g-2">
                                         {% for item in section.fields %}
                                             <div class="{{ item.col }}"{% if item.group %} data-conditional="{{ item.group }}"{% endif %}>
@@ -102,5 +105,6 @@
         </div>
     </form>
 
+    <script src="{% static 'employees/js/placement_fields.js' %}"></script>
     <script src="{% static 'employees/js/employee_form.js' %}"></script>
 {% endblock %}

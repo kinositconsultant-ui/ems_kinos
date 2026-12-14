@@ -13,7 +13,7 @@ from django.utils import timezone
 from employees.models import Employee, EmployeeAssignment
 from organization.models import Office, Position
 
-from .forms import EmployeeScheduleForm, ShiftForm
+from .forms import EmployeeScheduleForm, HolidayForm, ShiftForm
 from .models import (
     AttendanceEvent,
     AttendancePolicy,
@@ -166,7 +166,7 @@ class ScheduleSnapshotTests(ScheduleFixture, TestCase):
         self.morning.break_start_time = time(12, 30)
         self.morning.break_end_time = time(13, 30)
         self.morning.grace_period_minutes = 0
-        self.morning.save()
+        self.morning.save(_schedule_sync=True)
         schedule.refresh_from_db()
         self.assertEqual(before, (schedule.scheduled_start_at, schedule.scheduled_end_at, schedule.scheduled_break_start_at))
         self.assertEqual(schedule.effective_grace_minutes, 10)  # frozen value, not the new shift value
@@ -251,6 +251,29 @@ class HolidayTests(ScheduleFixture, TestCase):
         with self.assertRaises(ValidationError):
             Holiday(name="national day", holiday_type="national", start_date=self.day, end_date=self.day).full_clean()
 
+    def test_holiday_create_and_edit_forms_load_for_admin(self):
+        admin = get_user_model().objects.create_superuser("root", "root@example.com", "pw")
+        self.client.force_login(admin)
+        start = timezone.localdate() + timedelta(days=1)
+        data = {
+            "holiday_type": Holiday.HolidayType.NATIONAL,
+            "office": "",
+            "name": "Upcoming National Day",
+            "start_date": start.isoformat(),
+            "end_date": start.isoformat(),
+            "description": "",
+            "is_active": "on",
+        }
+
+        self.assertEqual(self.client.get(reverse("attendance:holiday-create")).status_code, 200)
+        response = self.client.post(reverse("attendance:holiday-create"), data)
+        self.assertEqual(response.status_code, 302)
+        holiday = Holiday.objects.get(name=data["name"])
+        self.assertEqual(
+            self.client.get(reverse("attendance:holiday-update", args=[holiday.pk])).status_code,
+            200,
+        )
+
     def test_scheduling_on_a_holiday_is_allowed_with_a_warning(self):
         Holiday.objects.create(name="National Day", holiday_type="national", start_date=self.day, end_date=self.day)
         form = EmployeeScheduleForm(data={
@@ -274,7 +297,7 @@ class PolicyTests(ScheduleFixture, TestCase):
         self.make_base()
 
     def _policy(self, **kwargs):
-        defaults = dict(policy_name="P", effective_from=date(2026, 1, 1), require_liveness=True)
+        defaults = dict(policy_name="P", effective_from=date(2026, 1, 1), require_liveness=True, closing_after_end_minutes=60)
         defaults.update(kwargs)
         return AttendancePolicy(**defaults)
 
@@ -315,7 +338,7 @@ class FourEventCalculationTests(ScheduleFixture, TestCase):
     def setUp(self):
         self.make_base()
         self.policy = AttendancePolicy.objects.create(
-            policy_name="P", office=self.office, effective_from=date(2026, 1, 1), absent_after_minutes=180,
+            policy_name="P", office=self.office, effective_from=date(2026, 1, 1), closing_after_end_minutes=120,
             require_liveness=True,
         )
 
@@ -549,14 +572,14 @@ class FourEventCalculationTests(ScheduleFixture, TestCase):
         # Check Out pada jendela valid (setelah shift selesai 17:30, sebelum
         # tutup operasional 19:30) diperbolehkan meskipun Break Out/In masih kosong.
         self.assertEqual(
-            decide_next_event(schedule, record, at(WORK_DATE, 18, 0), self.policy), CHECK_OUT
+            decide_next_event(schedule, record, at(WORK_DATE, 18, 0), self.policy, requested_action=CHECK_OUT), CHECK_OUT
         )
         # Menyimpan CHECK_OUT aktual: BREAK_OUT dan BREAK_IN tetap kosong.
         self._store(schedule, CHECK_OUT, at(WORK_DATE, 18, 0))
         record.refresh_from_db()
         # Check-in tepat waktu → status PRESENT (LATE hanya ditetapkan saat
         # check-in melewati grace period, bukan pada check-out).
-        self.assertEqual(record.status, AttendanceRecord.Status.PRESENT)
+        self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
         self.assertEqual(record.late_minutes, 0)  # check-in tepat waktu
         self.assertEqual(AttendanceEvent.objects.count(), 2)  # Check In + Check Out only
 
@@ -571,7 +594,7 @@ class FourEventCalculationTests(ScheduleFixture, TestCase):
         record.refresh_from_db()
         self.assertEqual(flagged, 1)
         self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
-        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.PENDING)
+        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.NOT_REQUIRED)
         self.assertIn("Break In", record.remarks)
         self.assertEqual(AttendanceEvent.objects.count(), 2)  # no invented events
 
@@ -613,14 +636,32 @@ class KioskFourEventTests(KioskFixtureMixin, TestCase):
         self._post_capture(now=self.now)  # Check In
         # Check Out pada jendela valid (setelah shift selesai, sebelum tutup operasional)
         # Break Out/Break In masih kosong, tapi Check Out diperbolehkan.
-        response = self._post_capture(now=self.now + timedelta(hours=8, minutes=5))
+        response = self._post_capture(now=self.now + timedelta(hours=2, seconds=30), attendance_action=CHECK_OUT)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["action"], CHECK_OUT)
         record = AttendanceRecord.objects.get(schedule=self.schedule)
         self.assertEqual(AttendanceEvent.objects.count(), 2)  # Check In + Check Out only
         # Status belum final pada saat scan; Incomplete ditetapkan setelah penutupan.
-        self.assertNotEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
+        self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
         self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.NOT_REQUIRED)
+        self.assertIn("Break Out, Break In", response.json()["message"])
+        self.assertIsNone(response.json()["total_work_minutes"])
+        self.assertTrue(record.is_early_departure)
+        self.assertEqual(self._post_capture(now=self.now + timedelta(hours=4)).status_code, 409)
+
+    def test_explicit_checkout_requires_check_in_and_can_end_an_unfinished_break(self):
+        self._snapshot_schedule()
+        self.assertEqual(self._post_capture(now=self.now, attendance_action=CHECK_OUT).status_code, 409)
+        self.assertFalse(AttendanceEvent.objects.exists())
+        self.assertEqual(self._post_capture(now=self.now).json()["action"], CHECK_IN)
+        self.assertEqual(self._post_capture(now=self.now + timedelta(hours=2)).json()["action"], BREAK_OUT)
+        response = self._post_capture(now=self.now + timedelta(hours=3), attendance_action=CHECK_OUT)
+        self.assertEqual(response.status_code, 200)
+        record = AttendanceRecord.objects.get(schedule=self.schedule)
+        self.assertEqual(record.punch_facts.missing, ("Break In",))
+        self.assertEqual(record.punch_facts.confirmed_minutes, 120)
+        self.assertIsNone(record.punch_facts.final_minutes)
+        self.assertEqual(record.events.count(), 3)
 
     def test_unpublished_schedule_cannot_receive_attendance(self):
         EmployeeSchedule.objects.filter(pk=self.schedule.pk).update(status=EmployeeSchedule.Status.PLANNED)
@@ -634,7 +675,7 @@ class KioskFourEventTests(KioskFixtureMixin, TestCase):
         record = AttendanceRecord.objects.get(schedule=self.schedule)
         policy = record.attendance_policy
         self.assertIsNotNone(policy)
-        AttendancePolicy.objects.filter(pk=policy.pk).update(absent_after_minutes=1)
+        AttendancePolicy.objects.filter(pk=policy.pk).update(closing_after_end_minutes=35)
         record.refresh_from_db()
         self.assertEqual(record.attendance_policy_id, policy.pk)
 
@@ -690,7 +731,7 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
     def setUp(self):
         self.make_base()
         self.policy = AttendancePolicy.objects.create(
-            policy_name="P", office=self.office, effective_from=date(2026, 1, 1), absent_after_minutes=180,
+            policy_name="P", office=self.office, effective_from=date(2026, 1, 1), closing_after_end_minutes=120,
             require_liveness=True,
         )
         self.work_date = WORK_DATE
@@ -742,7 +783,7 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
         self.assertEqual(flagged, 1)
         record.refresh_from_db()
         self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
-        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.PENDING)
+        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.NOT_REQUIRED)
         self.assertIn("Break Out", record.remarks)
         self.assertEqual(AttendanceEvent.objects.count(), 1)
 
@@ -793,6 +834,28 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
         self.assertEqual(record.status, AttendanceRecord.Status.LATE)
         self.assertEqual(record.late_minutes, 5)
 
+    def test_duration_and_schedule_indicators_are_independent(self):
+        cases = (
+            ("late full hours", (8, 45), (14, 0), (17, 45), 420, 0, True, False),
+            ("on time early", (8, 30), (14, 0), (17, 0), 390, -30, False, True),
+            ("late and early", (8, 45), (14, 0), (17, 0), 375, -45, True, True),
+            ("long break", (8, 30), (14, 30), (17, 30), 390, -30, False, False),
+        )
+        for offset, (label, check_in, break_in, check_out, total, difference, late, early) in enumerate(cases, 1):
+            with self.subTest(label=label):
+                day = self.work_date + timedelta(days=offset)
+                schedule = self.make_schedule(work_date=day)
+                for kind, clock in zip((CHECK_IN, BREAK_OUT, BREAK_IN, CHECK_OUT),
+                                       (check_in, (12, 0), break_in, check_out)):
+                    self._store(schedule, kind, at(day, *clock))
+                record = AttendanceRecord.objects.get(schedule=schedule)
+                self.assertTrue(record.is_present)
+                self.assertEqual(record.is_late, late)
+                self.assertEqual(record.is_early_departure, early)
+                self.assertEqual(record.punch_facts.final_minutes, total)
+                self.assertEqual(record.duration_difference, difference)
+                self.assertEqual(record.approved_overtime_minutes, 0)
+
     def test_late_plus_missing_events_stays_incomplete_with_late_minutes(self):
         # Check-in terlambat, kemudian Break Out tersimpan tapi sisanya kurang.
         self._store(self.schedule, CHECK_IN, at(self.work_date, 8, 45))
@@ -804,6 +867,40 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
         self.assertEqual(record.late_minutes, 5)
         self.assertIn("Break In", record.remarks)
         self.assertIn("Check Out", record.remarks)
+        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.NOT_REQUIRED)
+
+    def test_imported_missing_break_out_confirms_only_post_break_work(self):
+        record = self._store(self.schedule, CHECK_IN, at(self.work_date, 8, 30))
+        for kind, hour in ((BREAK_IN, 14), (CHECK_OUT, 17)):
+            AttendanceEvent.objects.create(
+                attendance_record=record, event_type=kind, occurred_at=at(self.work_date, hour),
+                source=AttendanceEvent.Source.SYSTEM,
+            )
+        self.assertEqual(self._run_reconciliation(), 1)
+        record.refresh_from_db()
+        self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
+        self.assertEqual(record.punch_facts.missing, ("Break Out",))
+        self.assertEqual(record.punch_facts.confirmed_minutes, 180)
+        self.assertIsNone(record.duration_difference)
+        self.assertEqual(record.events.count(), 3)
+
+    def test_finalizer_preserves_existing_pending_review_and_flags_invalid_order(self):
+        record = self._store(self.schedule, CHECK_IN, at(self.work_date, 8, 30))
+        record.review_status = AttendanceRecord.ReviewStatus.PENDING
+        record.save(update_fields=["review_status"])
+        for kind, hour in ((BREAK_OUT, 14), (BREAK_IN, 12), (CHECK_OUT, 17)):
+            AttendanceEvent.objects.create(
+                attendance_record=record, event_type=kind, occurred_at=at(self.work_date, hour),
+                source=AttendanceEvent.Source.SYSTEM,
+            )
+        self.assertEqual(self._run_reconciliation(), 1)
+        self.assertEqual(self._run_reconciliation(), 0)
+        record.refresh_from_db()
+        self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
+        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.PENDING)
+        self.assertIn("out of chronological order", record.remarks)
+        self.assertIsNone(record.punch_facts.final_minutes)
+        self.assertEqual(record.events.count(), 4)
 
     def test_midnight_shift_not_finalized_too_early(self):
         night = self.make_schedule(shift=self.night, work_date=self.work_date)
@@ -942,19 +1039,19 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
 
         # Check Out pada jendela valid (17:30 = shift end) meskipun Break In masih kosong.
         self.assertEqual(
-            decide_next_event(self.schedule, record, at(self.work_date, 17, 30), self.policy), CHECK_OUT
+            decide_next_event(self.schedule, record, at(self.work_date, 17, 30), self.policy, requested_action=CHECK_OUT), CHECK_OUT
         )
         self._store(self.schedule, CHECK_OUT, at(self.work_date, 17, 30))
         self.assertEqual(AttendanceEvent.objects.count(), 3)  # Check In + Break Out + Check Out
         record.refresh_from_db()
         # Break In masih kosong, status belum final (Incomplete ditetapkan setelah penutupan).
-        self.assertNotEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
+        self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
         self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.NOT_REQUIRED)
 
         # Setelah penutupan, finalisasi menjadi Incomplete dengan alasan Break In yang hilang,
         # late_minutes tetap tersimpan (check-in tepat waktu → 0).
         flagged = mark_incomplete_sessions(now=at(self.work_date, 19, 31))
-        self.assertEqual(flagged, 1)
+        self.assertEqual(flagged, 0)
         record.refresh_from_db()
         self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
         self.assertIn("Break In", record.remarks)

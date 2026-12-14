@@ -6,9 +6,10 @@ notification effective-branch selection, and historical report access after a
 transfer. Uses an isolated test database and controlled dates (DILI_TODAY).
 """
 from datetime import date, time, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.contrib.auth.models import Group
+from django.contrib.auth.models import Group, Permission
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.urls import reverse
@@ -44,6 +45,9 @@ def _mk_shift(office, code="DAY", name="Day Shift"):
 
 class WorkflowBase(TestCase):
     def setUp(self):
+        localdate_patcher = patch("django.utils.timezone.localdate", return_value=DILI_TODAY)
+        localdate_patcher.start()
+        self.addCleanup(localdate_patcher.stop)
         self.office_a = _mk_office("DIL", "Dili Office")
         self.office_b = _mk_office("BAU", "Baucau Office")
         self.dept_a1 = Department.objects.create(
@@ -144,13 +148,23 @@ class AssignmentContractBoundaryTests(WorkflowBase):
         with self.assertRaises(ValidationError):
             a.full_clean()
 
-    def test_omitted_end_with_finite_contract_is_bounded(self):
+    def test_omitted_assignment_end_remains_open_and_is_effectively_contract_bounded(self):
         a = EmployeeAssignment(
             employee=self.employee, position=self.pos_a1,
             start_date=self.employee.contract_start_date, end_date=None, is_primary=False,
         )
         a.full_clean()
-        self.assertEqual(a.end_date, self.employee.contract_end_date)
+        self.assertIsNone(a.end_date)
+        self.assertEqual(a.effective_end_date, self.employee.contract_end_date)
+
+    def test_missing_start_with_end_returns_field_validation_error(self):
+        a = EmployeeAssignment(
+            employee=self.employee, position=self.pos_a1,
+            start_date=None, end_date=self.employee.contract_end_date, is_primary=False,
+        )
+        with self.assertRaises(ValidationError) as raised:
+            a.full_clean()
+        self.assertIn("start_date", raised.exception.message_dict)
 
     def test_existing_assignment_predating_contract_is_not_rejected(self):
         # Historical continuity: an existing assignment that started before the
@@ -506,6 +520,16 @@ class ExpiryNotificationBranchTests(WorkflowBase):
     def setUp(self):
         super().setUp()
         self.group = Group.objects.create(name="Staff HR")
+        self.group.permissions.add(
+            Permission.objects.get(
+                content_type__app_label="employee_requests",
+                codename="view_notification",
+            ),
+            Permission.objects.get(
+                content_type__app_label="employees",
+                codename="view_employee",
+            ),
+        )
         self.hr_a = User.objects.create_user(username="hr-a", password="pw")
         self.hr_a.groups.add(self.group)
         self.hr_b = User.objects.create_user(username="hr-b", password="pw")
@@ -564,7 +588,7 @@ class ExpiryNotificationBranchTests(WorkflowBase):
 
     def test_recipient_not_future_branch_before_effective(self):
         # Future-dated transfer: before it is effective, office A remains the branch.
-        future = DILI_TODAY + timedelta(days=10)
+        future = DILI_TODAY + timedelta(days=1)
         self.transfer(position=self.pos_b1, start_date=future, shift=self.shift_b)
         send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
         self.assertTrue(
@@ -578,6 +602,19 @@ class ExpiryNotificationBranchTests(WorkflowBase):
                 recipient_user=self.hr_b,
                 notification_type=Notification.NotificationType.GENERAL,
             ).exists()
+        )
+
+    def test_alert_evaluation_date_controls_branch_before_and_after_transfer(self):
+        effective_date = DILI_TODAY + timedelta(days=1)
+        self.transfer(position=self.pos_b1, start_date=effective_date, shift=self.shift_b)
+        before = send_upcoming_contract_expiry_alerts(today=DILI_TODAY)
+        after = send_upcoming_contract_expiry_alerts(today=effective_date)
+        repeated = send_upcoming_contract_expiry_alerts(today=effective_date)
+        self.assertEqual((before.sent_count, after.sent_count, repeated.already_sent_count), (1, 1, 1))
+        self.assertEqual(
+            set(Notification.objects.filter(notification_type=Notification.NotificationType.GENERAL)
+                .values_list("recipient_user_id", flat=True)),
+            {self.hr_a.pk, self.hr_b.pk},
         )
 
     def test_dedup_repeated_run(self):
@@ -596,6 +633,12 @@ class HistoricalReportAccessTests(WorkflowBase):
     def setUp(self):
         super().setUp()
         self.group = Group.objects.create(name="Staff HR")
+        self.group.permissions.add(
+            Permission.objects.get(
+                content_type__app_label="attendance",
+                codename="view_attendancerecord",
+            )
+        )
         self.hr_a = User.objects.create_user(username="hr-a2", password="pw")
         self.hr_a.groups.add(self.group)
         self.hr_b = User.objects.create_user(username="hr-b2", password="pw")
@@ -618,12 +661,13 @@ class HistoricalReportAccessTests(WorkflowBase):
 
     def _attendance_record(self, assignment, work_date):
         from attendance.models import AttendanceRecord
+        shift = self.shift_a if assignment.position.office_id == self.office_a.pk else self.shift_b
         schedule = EmployeeSchedule(
-            employee_assignment=assignment, shift=self.shift_a, work_date=work_date,
+            employee_assignment=assignment, shift=shift, work_date=work_date,
             status=EmployeeSchedule.Status.SCHEDULED,
             schedule_source=EmployeeSchedule.ScheduleSource.MANUAL,
         )
-        schedule.apply_snapshot(build_schedule_snapshot(self.shift_a, work_date))
+        schedule.apply_snapshot(build_schedule_snapshot(shift, work_date))
         schedule.full_clean()
         schedule.save()
         record = AttendanceRecord.objects.create(

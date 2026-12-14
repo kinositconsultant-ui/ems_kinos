@@ -12,7 +12,7 @@ from django.utils import timezone
 from django.db.models import ProtectedError
 from openpyxl import load_workbook
 
-from attendance.models import AttendanceEvent, AttendanceRecord, EmployeeSchedule, FaceVerificationLog, Holiday, Shift
+from attendance.models import AttendanceEvent, AttendancePolicy, AttendanceRecord, EmployeeSchedule, FaceVerificationLog, Holiday, Shift
 from attendance.services.workflow import mark_incomplete_sessions
 from audittrail.models import AuditLog
 from employees.models import Employee, EmployeeAssignment, UserEmployeeLink
@@ -153,7 +153,7 @@ class ApprovedRoutingTests(TestCase):
                     if kind == types.BUSINESS_TRIP:
                         self.assertIsNone(record.leave_type_id)
                         self.assertEqual(record.travel_destination, "Baucau")
-        self.assertEqual(AttendanceRecord.objects.get().leave_type, self.leave)
+        self.assertEqual(AttendanceRecord.objects.get(leave_request__isnull=False).leave_type, self.leave)
         self.assertFalse(AttendanceEvent.objects.exists())
 
     def approved_leave(self, first, last=None, **fields):
@@ -272,11 +272,7 @@ class ApprovedRoutingTests(TestCase):
         annual_type.save(update_fields=["name"])
         self.approved_leave(ordinary.work_date, status=EmployeeRequest.Status.PENDING)
         self.approved_leave(published.work_date)
-        trip = self.approved_leave(
-            ordinary.work_date, request_type=EmployeeRequest.RequestType.BUSINESS_TRIP,
-            leave_type=None, travel_destination="Baucau",
-        )
-        self.process(trip)
+        self.approved_trip(ordinary.work_date, schedule_processed_at=timezone.now())
 
         permission = Permission.objects.get(content_type__app_label="attendance", codename="view_employeeschedule")
         for user in (self.hr, self.foreign_hr, self.other_xefe):
@@ -306,6 +302,9 @@ class ApprovedRoutingTests(TestCase):
 
     def test_leave_reports_snapshot_and_finalizer_in_both_orders(self):
         first = self.day.replace(day=1) - timedelta(days=8)
+        AttendancePolicy.objects.create(
+            office=self.branch, policy_name="Closing", effective_from=first, closing_after_end_minutes=60,
+        )
         regular = self.make_schedule(first)
         night = self.make_schedule(first + timedelta(days=2))
         night.scheduled_end_at = self.at(night.work_date + timedelta(days=1), 6)
@@ -382,7 +381,7 @@ class ApprovedRoutingTests(TestCase):
             workbook.close()
         aggregate = self.client.get(reverse("attendance:report-offices"), params)
         self.assertIn("On leave", aggregate.context["headers"])
-        self.assertEqual(aggregate.context["rows"][0][2:], (2, 0, 0, 0, 2, 0, 0))
+        self.assertEqual(aggregate.context["rows"][0][2:], (2, 0, 0, 0, 2, 0, 0, 0, 0))
         self.client.force_login(self.employee)
         with patch("core.views.timezone.localdate", return_value=night.work_date):
             dashboard = self.client.get(reverse("dashboard"))
@@ -392,6 +391,182 @@ class ApprovedRoutingTests(TestCase):
         self.client.force_login(self.foreign_hr)
         self.assertNotContains(self.client.get(report, params), "Annual Leave")
         self.assertEqual(self.client.get(detail).status_code, 404)
+
+    def approved_trip(self, first, last=None, **fields):
+        return self.approved_leave(
+            first, last, request_type=EmployeeRequest.RequestType.BUSINESS_TRIP,
+            leave_type=None, travel_destination="Baucau", **fields,
+        )
+
+    def test_explicit_timing_correction_preserves_processed_leave_and_exempts_optional_trip(self):
+        day = self.day - timedelta(days=7)
+        schedule = self.make_schedule(day)
+        EmployeeSchedule.objects.filter(pk=schedule.pk).update(
+            scheduled_start_at=self.at(day, 8, 30),
+            scheduled_end_at=self.at(day, 17, 30),
+            scheduled_break_start_at=self.at(day, 12),
+            scheduled_break_end_at=self.at(day, 14),
+        )
+        annual = LeaveType.objects.create(code="CORRECT-ANNUAL", name="Annual Leave")
+        leave_request = self.approved_leave(day, day, leave_type=annual)
+        self.process(leave_request)
+        record_before = AttendanceRecord.objects.filter(schedule=schedule).values().get()
+        request_before = EmployeeRequest.objects.filter(pk=leave_request.pk).values().get()
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.scheduled_work_minutes, 420)
+        url = reverse("attendance:schedule-timing-correction", args=[schedule.pk])
+        self.client.force_login(self.hr)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        admin = get_user_model().objects.create_superuser(username="verified-timing-correction")
+        self.client.force_login(admin)
+        data = {"start_time": "08:30", "end_time": "17:30", "break_start_time": "12:00",
+                "break_end_time": "13:00", "reason": "Correct confirmed planned break."}
+        preview = self.client.post(url, {**data, "action": "save"})
+        self.assertContains(preview, "Expected 480 min")
+        self.assertContains(preview, "Annual Leave")
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.scheduled_work_minutes, 420)
+        response = self.client.post(url, {**data, "action": "save", "schedule_preview_token": preview.context["schedule_preview_token"]})
+        self.assertRedirects(response, reverse("attendance:schedule-detail", args=[schedule.pk]))
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.scheduled_work_minutes, 480)
+        self.assertTrue(schedule.timing_override)
+        self.assertEqual(AttendanceRecord.objects.filter(schedule=schedule).values().get(), record_before)
+        self.assertEqual(EmployeeRequest.objects.filter(pk=leave_request.pk).values().get(), request_before)
+        self.assertTrue(AuditLog.objects.filter(entity_type="EmployeeSchedule", object_id=str(schedule.pk),
+                                                reason=data["reason"]).exists())
+
+        trip_day = day + timedelta(days=1)
+        trip_schedule = self.make_schedule(trip_day)
+        EmployeeSchedule.objects.filter(pk=trip_schedule.pk).update(
+            scheduled_break_start_at=self.at(trip_day, 12), scheduled_break_end_at=self.at(trip_day, 13),
+        )
+        trip = self.approved_trip(trip_day, trip_day)
+        self.process(trip)
+        trip_record = AttendanceRecord.objects.get(schedule=trip_schedule)
+        for event, hour in (("check_in", 9), ("break_start", 12), ("break_end", 13), ("check_out", 16)):
+            AttendanceEvent.objects.create(attendance_record=trip_record, event_type=event, source="system",
+                                           occurred_at=self.at(trip_day, hour))
+        self.assertIsNotNone(trip_record.punch_facts.final_minutes)
+        self.assertIsNone(trip_record.duration_difference)
+        self.client.force_login(admin)
+        report = self.client.get(reverse("attendance:report-daily"), {"start_date": day, "end_date": trip_day})
+        expected = report.context["headers"].index("Expected minutes")
+        difference = report.context["headers"].index("Duration difference")
+        self.assertTrue(all(row[expected] == 480 and row[difference] == "" for row in report.context["rows"]))
+
+    def test_trip_preview_processing_reports_and_finalization(self):
+        day = self.day - timedelta(days=7)
+        AttendancePolicy.objects.create(
+            office=self.branch, policy_name="Trip closing", effective_from=day,
+            closing_after_end_minutes=30,
+        )
+        automatic = self.make_schedule(day)
+        overnight = self.make_schedule(day + timedelta(days=1))
+        overnight.scheduled_end_at = self.at(day + timedelta(days=2), 6)
+        overnight.save(update_fields=["scheduled_end_at"])
+        rest = self.make_schedule(day + timedelta(days=2))
+        AttendanceRecord.objects.create(schedule=rest, status=AttendanceRecord.Status.REST_DAY)
+        missing = day + timedelta(days=3)
+        outside = self.make_schedule(day + timedelta(days=4))
+        trip = self.approved_trip(day, missing)
+        now = self.at(self.day, 12)
+        self.assertEqual(mark_incomplete_sessions(now=now, start_date=day, end_date=day), 1)
+        self.assertEqual(automatic.attendance_record.status, AttendanceRecord.Status.ABSENT)
+
+        self.client.force_login(self.hr)
+        preview = self.client.get(self.url("request-process-preview", trip.pk))
+        self.assertContains(preview, ">Record Business Trip</span>", count=2)
+        self.assertContains(preview, "Non-working schedule")
+        self.assertContains(preview, "Missing schedule")
+        self.assertEqual(preview.context["preview"].affected_ids, [automatic.pk, overnight.pk])
+        with patch("employee_requests.schedule_processing.log_action", side_effect=RuntimeError("audit failed")):
+            with self.assertRaisesRegex(RuntimeError, "audit failed"):
+                apply_schedule_processing(trip, actor_user=self.hr, office=self.branch)
+        trip.refresh_from_db()
+        self.assertIsNone(trip.schedule_processed_at)
+        self.assertFalse(AttendanceRecord.objects.filter(business_trip_request=trip).exists())
+
+        self.process(trip)
+        self.assertEqual(mark_incomplete_sessions(now=now), 1)
+        self.assertEqual(mark_incomplete_sessions(now=now), 0)
+        self.assertEqual(outside.attendance_record.status, AttendanceRecord.Status.ABSENT)
+        records = trip.processed_business_trip_attendance.all()
+        self.assertEqual(records.count(), 2)
+        self.assertFalse(records.exclude(status="scheduled", total_work_minutes=0, approved_overtime_minutes=0).exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
+        self.assertFalse(FaceVerificationLog.objects.exists())
+        audit = AuditLog.objects.get(entity_type="EmployeeRequest", object_id=str(trip.pk))
+        self.assertEqual(audit.after_data["results"][0]["previous_attendance_status"], "absent")
+        with self.assertRaises(ProtectedError):
+            trip.delete()
+        with self.assertRaises(ProtectedError):
+            overnight.delete()
+
+        for user in (self.hr, self.foreign_hr):
+            user.user_permissions.add(*Permission.objects.filter(
+                content_type__app_label="attendance",
+                codename__in=("view_attendancerecord", "view_employeeschedule"),
+            ))
+        self.client.force_login(self.hr)
+        params = {"start_date": day, "end_date": missing, "status": "business_trip"}
+        for route in ("history", "report-daily", "report-monthly"):
+            response = self.client.get(reverse(f"attendance:{route}"), params)
+            self.assertContains(response, "Business Trip")
+        schedule_list = self.client.get(reverse("attendance:schedule-list"), {"duty": "True"})
+        self.assertContains(schedule_list, "Business Trip (Published)", count=2)
+        daily = reverse("attendance:report-daily")
+        response = self.client.get(daily, {**params, "export": "csv"})
+        self.assertEqual(sum("Business Trip" in row for row in csv.reader(StringIO(response.content.decode("utf-8-sig")))), 2)
+        response = self.client.get(daily, {**params, "export": "xlsx"})
+        workbook = load_workbook(BytesIO(response.content), read_only=True)
+        try:
+            self.assertEqual(sum("Business Trip" in row for row in workbook.active.values), 2)
+        finally:
+            workbook.close()
+        employee_report = self.client.get(reverse("attendance:report-employees"), params)
+        headers = employee_report.context["headers"]
+        self.assertEqual(employee_report.context["rows"][0][headers.index("Business Trip")], 2)
+        self.client.force_login(self.foreign_hr)
+        self.assertEqual(self.client.get(daily, params).context["result_count"], 0)
+        self.assertEqual(self.client.get(reverse("attendance:record-detail", args=[records.first().pk])).status_code, 404)
+        self.assertEqual(self.client.get(self.url("request-process-preview", trip.pk)).status_code, 404)
+        self.assertEqual(self.client.post(self.url("request-process-result", trip.pk), {"confirm": "1"}).status_code, 404)
+
+    def test_trip_conflicts_and_historical_processing(self):
+        day = self.day - timedelta(days=5)
+        schedule = self.make_schedule(day)
+        trip = self.approved_trip(day, duration_type=EmployeeRequest.DurationType.HALF_DAY)
+        self.assertIn("full-day", build_schedule_processing_preview(trip).block_reason)
+        trip.duration_type = EmployeeRequest.DurationType.FULL_DAY
+        trip.save()
+        historical = self.approved_trip(day, schedule_processed_at=timezone.now())
+        _, state, _ = apply_schedule_processing(historical, actor_user=self.hr, office=self.branch)
+        self.assertEqual(state, "already_processed")
+        self.assertFalse(AttendanceRecord.objects.exists())
+        record = AttendanceRecord.objects.create(
+            schedule=schedule, status=AttendanceRecord.Status.ABSENT, remarks="Manually classified",
+        )
+        self.assertIn("automatic no-show", build_schedule_processing_preview(trip).targets[0].reason)
+        record.status = AttendanceRecord.Status.PRESENT
+        record.remarks = ""
+        record.review_status = AttendanceRecord.ReviewStatus.APPROVED
+        record.save()
+        self.assertIn("review decision", build_schedule_processing_preview(trip).targets[0].reason)
+        record.review_status = AttendanceRecord.ReviewStatus.NOT_REQUIRED
+        record.save()
+        AttendanceEvent.objects.create(
+            attendance_record=record, event_type=AttendanceEvent.EventType.CORRECTION,
+            source=AttendanceEvent.Source.APPROVED_CORRECTION, occurred_at=self.at(day, 8),
+        )
+        self.assertIn("approved correction", build_schedule_processing_preview(trip).targets[0].reason)
+        record.events.all().delete()
+        record.status = AttendanceRecord.Status.SCHEDULED
+        record.save()
+        self.process(trip)
+        overlap = self.approved_trip(day)
+        self.assertIn("already has processed", build_schedule_processing_preview(overlap).targets[0].reason)
+        self.assertFalse(build_schedule_processing_preview(self.approved_leave(day)).can_apply)
 
     def test_leave_conflicts_partial_and_rollback(self):
         first = self.day - timedelta(days=3)

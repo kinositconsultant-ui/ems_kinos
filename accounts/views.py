@@ -18,6 +18,8 @@ from audittrail.services import log_action
 from core.permissions import can_manage_groups
 
 from .forms import GroupForm, UserCreateForm, UserUpdateForm
+from employee_requests.workflow_lock import lock_workflow_writes
+
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -77,7 +79,15 @@ class UserListView(UserPermissionMixin, ListView):
         return context
 
 
-class UserCreateView(UserPermissionMixin, CreateView):
+class AccountWriteMixin:
+    def post(self, request, *args, **kwargs):
+        with transaction.atomic():
+            lock_workflow_writes()
+            return super().post(request, *args, **kwargs)
+
+
+
+class UserCreateView(UserPermissionMixin, AccountWriteMixin, CreateView):
     permission_required = "auth.add_user"
     form_class = UserCreateForm
     template_name = "accounts/user_form.html"
@@ -109,7 +119,7 @@ class UserCreateView(UserPermissionMixin, CreateView):
         return response
 
 
-class UserUpdateView(UserPermissionMixin, UpdateView):
+class UserUpdateView(UserPermissionMixin, AccountWriteMixin, UpdateView):
     permission_required = "auth.change_user"
     model = User
     form_class = UserUpdateForm
@@ -155,7 +165,7 @@ class UserUpdateView(UserPermissionMixin, UpdateView):
             )
         messages.success(self.request, f'User "{self.object.username}" was updated.')
         return response
-class UserDeactivateView(UserPermissionMixin, View):
+class UserDeactivateView(UserPermissionMixin, AccountWriteMixin, View):
     permission_required = "auth.change_user"
 
     def dispatch(self, request, *args, **kwargs):
@@ -298,8 +308,6 @@ class GroupFormView(GroupPermissionMixin, View):
         form = None
         try:
             with transaction.atomic():
-                from employee_requests.workflow_lock import lock_workflow_writes
-
                 lock_workflow_writes()
                 form = self.get_form(pk, request.POST, lock=True)
                 if form.is_valid():

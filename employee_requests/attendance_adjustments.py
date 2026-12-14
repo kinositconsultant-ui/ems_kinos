@@ -17,10 +17,6 @@ def adjustment_targets(request_record):
 def describe_adjustments(request_record, records):
     kind = request_record.request_type
     types = EmployeeRequest.RequestType
-    if kind == types.BUSINESS_TRIP:
-        if not request_record.travel_destination:
-            raise ValueError("The travel destination is missing. Record the destination before completing processing.")
-        return []
     if kind == types.ATTENDANCE_CORRECTION and not request_record.attendance_record_id:
         raise ValueError("An attendance correction requires a specific attendance record.")
     if not records:

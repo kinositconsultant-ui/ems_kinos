@@ -59,11 +59,14 @@ class EmployeePermanentDeletionTests(TransactionTestCase):
             event_type="check_in", match_result="matched", occurred_at=timezone.now(), **extra,
         )
 
-    def office_setup(self):
+    def office_setup(self, *, target_assignment_mode="all"):
         office = Office.objects.create(office_code="DIL", office_name="Dili Office")
         department = Department.objects.create(office=office, department_code="OPS", department_name="Operations")
         position = Position.objects.create(office=office, department=department, position_code="P1", position_title="Example")
-        shift = Shift.objects.create(office=office, shift_code="DAY", name="Day", start_time=time(9), end_time=time(17))
+        shift = Shift.objects.create(
+            office=office, shift_code="DAY", name="Day", start_time=time(9), end_time=time(17),
+            target_assignment_mode=target_assignment_mode,
+        )
         return office, department, position, shift
 
     def history(self, employee, position, shift, actor, *, policy=None, leave_type=None):
@@ -170,8 +173,10 @@ class EmployeePermanentDeletionTests(TransactionTestCase):
         permission = Permission.objects.get(content_type__app_label="employees", codename="view_employee")
         group.permissions.add(permission)
         user.groups.add(group)
-        office, department, position, shift = self.office_setup()
-        policy = AttendancePolicy.objects.create(office=office, effective_from=date(2025, 1, 1))
+        office, department, position, shift = self.office_setup(target_assignment_mode="specific")
+        policy = AttendancePolicy.objects.create(
+            office=office, effective_from=date(2025, 1, 1), closing_mode=AttendancePolicy.ClosingMode.END_OF_DAY,
+        )
         holiday = Holiday.objects.create(
             office=office, name="Example", start_date=date(2025, 1, 2), end_date=date(2025, 1, 2),
         )
@@ -194,8 +199,6 @@ class EmployeePermanentDeletionTests(TransactionTestCase):
         other_assignment, other_schedule, other_attendance, other_request = self.history(
             other, position, shift, user, policy=policy, leave_type=leave_type,
         )
-        shift.target_assignment_mode = "specific"
-        shift.save(update_fields=["target_assignment_mode"])
         shift.target_assignments.add(assignment, other_assignment)
         target = Shift.target_assignments.through.objects.get(employeeassignment=assignment)
         other_request.attendance_record = attendance

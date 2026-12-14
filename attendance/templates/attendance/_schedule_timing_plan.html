@@ -1,0 +1,33 @@
+{% load tz %}
+<section class="card border-primary mb-3">
+    <div class="card-header fw-semibold">Schedule impact preview</div>
+    <div class="table-responsive">
+        <table class="table table-sm align-middle mb-0">
+            <thead><tr><th>Schedule</th><th>Saved interval and break</th><th>Proposed interval and break</th><th>Result</th></tr></thead>
+            <tbody>
+                {% for change in schedule_plan %}
+                    {% with schedule=change.schedule proposed=change.snapshot %}
+                    {% timezone schedule.office.timezone %}
+                    <tr>
+                        <td>{{ schedule.employee_label }}<br>{{ schedule.work_date|date:"Y-m-d" }} · #{{ schedule.pk }}</td>
+                        <td>{{ schedule.scheduled_start_at|date:"Y-m-d H:i:s" }} → {{ schedule.scheduled_end_at|date:"Y-m-d H:i:s" }}
+                            <br>Break {{ schedule.scheduled_break_start_at|date:"Y-m-d H:i:s"|default:"Unavailable" }} → {{ schedule.scheduled_break_end_at|date:"Y-m-d H:i:s"|default:"Unavailable" }}
+                            <br>Expected {% if schedule.scheduled_work_minutes is not None %}{{ schedule.scheduled_work_minutes }} min{% else %}Unavailable{% endif %}
+                        </td>
+                        <td>{% if proposed %}
+                            {{ proposed.start|date:"Y-m-d H:i:s" }} → {{ proposed.end|date:"Y-m-d H:i:s" }}
+                            <br>Break {{ proposed.break_start|date:"Y-m-d H:i:s" }} → {{ proposed.break_end|date:"Y-m-d H:i:s" }}
+                            <br>Expected {{ change.expected_minutes }} min
+                            {% else %}&mdash;{% endif %}
+                        </td>
+                        <td><strong>{{ change.disposition }}</strong>{% if change.reason %}<br>{{ change.reason }}{% endif %}</td>
+                    </tr>
+                    {% endtimezone %}
+                    {% endwith %}
+                {% empty %}
+                    <tr><td colspan="4">No saved schedules are linked to this Shift.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>

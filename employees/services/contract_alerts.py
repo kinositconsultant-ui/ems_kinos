@@ -3,10 +3,10 @@
 Recipients (fail-closed, never widened):
 
 * active Staff HR users whose *verified* branch scope equals the employee's branch
-  (current primary assignment office);
-* active employee-role accounts linked to that Employee through ``UserEmployeeLink``.
+  (current primary assignment office), and who can view both notifications and the
+  employee record.
 
-Other administrative accounts that merely share the Employee link are not notified.
+Employee accounts and unrelated administrative accounts are not notified.
 
 Dedup is persistent: :class:`employee_requests.models.ContractExpiryAlert` has a
 database unique constraint on (employee, contract end date, recipient, alert type).
@@ -22,8 +22,7 @@ from datetime import date, timedelta
 import logging
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db import transaction
 from django.urls import NoReverseMatch, reverse
 from django.utils import timezone
 from zoneinfo import ZoneInfo
@@ -62,22 +61,21 @@ def business_today() -> date:
     return timezone.localtime(timezone.now(), tz).date()
 
 
-def _employee_branch(employee):
+def _employee_branch(employee, on_date):
     from core.permissions import current_primary_assignment
 
-    assignment = current_primary_assignment(employee)
+    assignment = current_primary_assignment(employee, on_date=on_date)
     if assignment is None:
         return None, None
     return assignment, assignment.position.office
 
 
-def _employee_recipients(employee, office):
+def _employee_recipients(office, on_date):
     """Return (recipients, invalid_scope_flag)."""
     from django.contrib.auth import get_user_model
 
     from core.permissions import (
         STAFF_HR_GROUP,
-        is_employee_group_user,
         is_staff_hr_user,
         resolve_staff_hr_office,
     )
@@ -92,20 +90,19 @@ def _employee_recipients(employee, office):
     staff_hr = (
         user_model.objects.filter(is_active=True, groups__name=STAFF_HR_GROUP)
         .distinct()
-        .select_related("employee_account_link__employee")
     )
     for user in staff_hr:
-        if is_staff_hr_user(user) and resolve_staff_hr_office(user) is not None:
-            if resolve_staff_hr_office(user).pk == office.pk:
-                recipients.append(user)
-
-    # Employee-role accounts linked to this employee.
-    linked_user_ids = employee.get_linked_user_ids(active_only=True)
-    if linked_user_ids:
-        linked = user_model.objects.filter(pk__in=linked_user_ids, is_active=True).distinct()
-        for user in linked:
-            if is_employee_group_user(user):
-                recipients.append(user)
+        if not is_staff_hr_user(user):
+            continue
+        user_office = resolve_staff_hr_office(user, on_date=on_date)
+        if user_office is None or user_office.pk != office.pk:
+            continue
+        if not (
+            user.has_perm("employee_requests.view_notification")
+            and user.has_perm("employees.view_employee")
+        ):
+            continue
+        recipients.append(user)
 
     unique = {}
     for user in recipients:
@@ -194,12 +191,12 @@ def send_upcoming_contract_expiry_alerts(*, today=None, dry_run=False) -> Contra
 
         alert_type = ContractExpiryAlert.AlertType.UPCOMING
         try:
-            assignment, office = _employee_branch(employee)
+            assignment, office = _employee_branch(employee, today)
             if office is None:
                 result.invalid_scope_count += 1
                 result.employees_with_invalid_scope.append(employee.employee_id)
                 continue
-            recipients, invalid_scope = _employee_recipients(employee, office)
+            recipients, invalid_scope = _employee_recipients(office, today)
             if invalid_scope:
                 result.invalid_scope_count += 1
                 result.employees_with_invalid_scope.append(employee.employee_id)

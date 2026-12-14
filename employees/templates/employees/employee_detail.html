@@ -20,6 +20,7 @@
             <a class="btn btn-outline-secondary" href="{% url 'employees:employee-list' %}">Back to list</a>
             {% if can_edit %}<a class="btn btn-primary" href="{% url 'employees:employee-update' object.pk %}">Edit</a>{% endif %}
             {% if can_deactivate %}<a class="btn btn-outline-danger" href="{{ deactivate_url }}"><i class="bi bi-person-x me-1" aria-hidden="true"></i>Deactivate</a>{% endif %}
+            {% if can_activate %}<a class="btn btn-outline-success" href="{{ activate_url }}"><i class="bi bi-person-check me-1" aria-hidden="true"></i>Activate</a>{% endif %}
             {% if can_add_assignment %}<a class="btn btn-outline-primary" href="{% url 'employees:assignment-create' %}?employee={{ object.pk }}">New assignment</a>{% endif %}
             <button type="button" class="btn btn-outline-dark" id="print-id-card" onclick="window.print()"><i class="bi bi-printer me-1" aria-hidden="true"></i>Print ID Card</button>
         </div>

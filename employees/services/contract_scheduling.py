@@ -434,9 +434,10 @@ def _cancel_future_contract_schedules(
             continue
         schedule.status = EmployeeSchedule.Status.CANCELLED
         schedule.cancelled_by_holiday = None
+        schedule.cancellation_reason = EmployeeSchedule.CancellationReason.CONTRACT_SYNC
         note = reason or "Cancelled by contract-based automatic scheduling reconciliation."
         schedule.notes = f"{schedule.notes}\n{note}".strip()
-        schedule.save(update_fields=["status", "cancelled_by_holiday", "notes", "updated_at"])
+        schedule.save(update_fields=["status", "cancelled_by_holiday", "cancellation_reason", "notes", "updated_at"])
         cancelled += 1
         cancelled_dates.add(schedule.work_date)
     return cancelled, blockers, cancelled_dates
@@ -610,11 +611,12 @@ def sync_contract_holiday_schedules(
                 continue
             schedule.status = EmployeeSchedule.Status.CANCELLED
             schedule.cancelled_by_holiday = active_hols.first()
+            schedule.cancellation_reason = EmployeeSchedule.CancellationReason.HOLIDAY
             schedule.notes = (
                 f"{schedule.notes}\nAutomatically cancelled due to holiday: "
                 f"{active_hols.first().name} ({active_hols.first().scope_label})"
             ).strip()
-            schedule.save(update_fields=["status", "cancelled_by_holiday", "notes", "updated_at"])
+            schedule.save(update_fields=["status", "cancelled_by_holiday", "cancellation_reason", "notes", "updated_at"])
             result.cancelled_count += 1
 
     holiday_cancelled_qs = EmployeeSchedule.objects.filter(
@@ -626,21 +628,23 @@ def sync_contract_holiday_schedules(
         attendance_record__isnull=True,
     ).select_related("shift", "employee_assignment", "cancelled_by_holiday")
     if holiday is not None and holiday.pk:
-        holiday_cancelled_qs = holiday_cancelled_qs.filter(cancelled_by_holiday=holiday)
+        holiday_cancelled_qs = holiday_cancelled_qs.filter(
+            _holiday_scope(holiday) | Q(cancelled_by_holiday=holiday)
+        )
     elif office is not None:
         holiday_cancelled_qs = holiday_cancelled_qs.filter(shift__office=office)
 
     for schedule in holiday_cancelled_qs:
         active_hols = holidays_on(schedule.shift.office, schedule.work_date)
         if active_hols.exists():
-            if holiday is not None and holiday.pk and not active_hols.filter(pk=holiday.pk).exists():
-                continue
-            schedule.cancelled_by_holiday = active_hols.first()
-            schedule.notes = (
-                f"{schedule.notes}\nAutomatically cancelled due to holiday: "
-                f"{active_hols.first().name} ({active_hols.first().scope_label})"
-            ).strip()
-            schedule.save(update_fields=["cancelled_by_holiday", "notes", "updated_at"])
+            active_holiday = active_hols.first()
+            if schedule.cancelled_by_holiday_id != active_holiday.pk:
+                schedule.cancelled_by_holiday = active_holiday
+                schedule.notes = (
+                    f"{schedule.notes}\nAutomatically cancelled due to holiday: "
+                    f"{active_holiday.name} ({active_holiday.scope_label})"
+                ).strip()
+                schedule.save(update_fields=["cancelled_by_holiday", "notes", "updated_at"])
             continue
 
         assignment = schedule.employee_assignment
@@ -699,9 +703,10 @@ def cancel_future_contract_schedules_after(employee, *, end_date, today=None, re
             continue
         schedule.status = EmployeeSchedule.Status.CANCELLED
         schedule.cancelled_by_holiday = None
+        schedule.cancellation_reason = EmployeeSchedule.CancellationReason.CONTRACT_SYNC
         note = reason or "Cancelled: the contract period was shortened."
         schedule.notes = f"{schedule.notes}\n{note}".strip()
-        schedule.save(update_fields=["status", "cancelled_by_holiday", "notes", "updated_at"])
+        schedule.save(update_fields=["status", "cancelled_by_holiday", "cancellation_reason", "notes", "updated_at"])
         cancelled += 1
     return cancelled, blockers
 
@@ -744,6 +749,16 @@ def synchronize_employee(employee, *, actor_user=None, previous=None, today=None
 
 
 def snapshot_employee_state(employee) -> dict:
+    today = timezone.localdate()
+    current_assignments = list(
+        employee.assignments.filter(is_primary=True, start_date__lte=today)
+        .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+        .filter(
+            Q(employee__contract_end_date__isnull=True)
+            | Q(employee__contract_end_date__gte=today)
+        )
+        .order_by("pk")
+    )
     return {
         "contract_start_date": getattr(employee, "contract_start_date", None),
         "contract_end_date": getattr(employee, "contract_end_date", None),
@@ -752,4 +767,8 @@ def snapshot_employee_state(employee) -> dict:
         ),
         "automatic_schedule_enabled": bool(getattr(employee, "automatic_schedule_enabled", False)),
         "employment_status": getattr(employee, "employment_status", None),
+        "primary_assignment_id": current_assignments[0].pk if len(current_assignments) == 1 else None,
+        "primary_assignment_effective_end_date": (
+            current_assignments[0].effective_end_date if len(current_assignments) == 1 else None
+        ),
     }

@@ -1,0 +1,24 @@
+{% extends "adminlte/page.html" %}
+
+{% block page_title %}Correct Saved Timing{% endblock %}
+
+{% block content %}
+<div class="container-lg">
+    <h1 class="h4">Correct Saved Timing</h1>
+    <p>{{ schedule.employee_label }} · {{ schedule.work_date }} · {{ schedule.office.timezone }}</p>
+    {% if attendance_record %}<p>Attendance attribution {{ attendance_record.attendance_status_label }}. Actual punches, request links, and processing history are retained.</p>{% endif %}
+    <form method="post" class="card card-body mb-3">
+        {% csrf_token %}
+        {% if schedule_preview_token %}
+            {% include "attendance/_schedule_timing_plan.html" %}
+            <input type="hidden" name="schedule_preview_token" value="{{ schedule_preview_token }}">
+        {% endif %}
+        {{ form.as_p }}
+        <div class="d-flex flex-wrap gap-2">
+            <a class="btn btn-outline-secondary" href="{% url 'attendance:schedule-detail' schedule.pk %}">Cancel</a>
+            <button class="btn btn-outline-primary" name="action" value="preview">Preview correction</button>
+            {% if schedule_preview_token %}<button class="btn btn-primary" name="action" value="save">Confirm correction</button>{% endif %}
+        </div>
+    </form>
+</div>
+{% endblock %}

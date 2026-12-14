@@ -1,17 +1,20 @@
 """Employee Schedule Add / Edit / View / List and the Office -> Employee/Shift dropdowns."""
 import re
-from datetime import date, time
+from datetime import date, time, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from employees.models import Employee, EmployeeAssignment, UserEmployeeLink
 from organization.models import Position
 
 from .forms import EmployeeScheduleForm
 from .models import AttendanceEvent, AttendanceRecord, EmployeeSchedule, Holiday, Shift
+from .services.scheduling import lock_schedule_scope
 from .test_work_schedules import WORK_DATE, ScheduleFixture
 
 
@@ -143,6 +146,29 @@ class EditFormTests(ScheduleFormTestBase):
     def edit_html(self):
         return self.client.get(reverse("attendance:schedule-update", args=[self.schedule.pk])).content.decode()
 
+    def test_cancel_action_persists_manual_provenance(self):
+        schedule = self.make_schedule(work_date=timezone.localdate() + timedelta(days=3))
+        response = self.client.post(reverse("attendance:schedule-cancel", args=[schedule.pk]))
+        self.assertEqual(response.status_code, 302)
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.status, EmployeeSchedule.Status.CANCELLED)
+        self.assertEqual(schedule.cancellation_reason, EmployeeSchedule.CancellationReason.MANUAL)
+
+    def test_cross_office_edit_locks_both_offices_before_saving(self):
+        work_date = timezone.localdate() + timedelta(days=3)
+        schedule = self.make_schedule(shift=self.other_shift, work_date=work_date, assignment=self.other_assignment)
+        data = {
+            "office": self.office.pk, "employee_assignment": self.assignment.pk, "shift": self.morning.pk,
+            "work_date": work_date.isoformat(), "status": schedule.status, "notes": "", "action": "save",
+        }
+        with patch("attendance.views.lock_schedule_scope", wraps=lock_schedule_scope) as lock:
+            response = self.client.post(reverse("attendance:schedule-update", args=[schedule.pk]), data)
+        self.assertEqual(response.status_code, 302, response.context and response.context["form"].errors)
+        self.assertEqual([call.args[0] for call in lock.call_args_list], sorted([self.office.pk, self.other_office.pk]))
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.shift_id, self.morning.pk)
+        self.assertEqual(schedule.employee_assignment_id, self.assignment.pk)
+
     def test_edit_shows_every_saved_value(self):
         html = self.edit_html()
         self.assertRegex(select_html(html, "id_office"), r'<option value="%d" selected' % self.office.pk)
@@ -155,7 +181,7 @@ class EditFormTests(ScheduleFormTestBase):
 
     def test_edit_keeps_inactive_shift_and_ended_employee_for_history(self):
         self.morning.is_active = False
-        self.morning.save()
+        self.morning.save(_schedule_sync=True)
         self.assignment.end_date = date(2026, 3, 1)
         self.assignment.save()
         html = self.edit_html()
@@ -180,7 +206,7 @@ class EditFormTests(ScheduleFormTestBase):
 
     def test_edit_with_inactive_saved_shift_still_saves_notes(self):
         self.morning.is_active = False
-        self.morning.save()
+        self.morning.save(_schedule_sync=True)
         response = self.client.post(reverse("attendance:schedule-update", args=[self.schedule.pk]), {
             "office": self.office.pk, "employee_assignment": self.assignment.pk, "shift": self.morning.pk,
             "work_date": "2026-03-02", "status": "scheduled", "notes": "Updated", "action": "save",
@@ -206,9 +232,57 @@ class EditFormTests(ScheduleFormTestBase):
     def test_shift_edit_does_not_change_the_saved_snapshot(self):
         before = (self.schedule.scheduled_start_at, self.schedule.scheduled_end_at)
         self.morning.start_time = time(9)
-        self.morning.save()
+        self.morning.save(_schedule_sync=True)
         self.schedule.refresh_from_db()
         self.assertEqual((self.schedule.scheduled_start_at, self.schedule.scheduled_end_at), before)
+
+    def test_edit_can_preview_and_apply_current_shift_timing_explicitly(self):
+        work_date = timezone.localdate() + timedelta(days=3)
+        schedule = self.make_schedule(work_date=work_date)
+        EmployeeSchedule.objects.filter(pk=schedule.pk).update(timing_override=None)
+        self.morning.break_start_time = time(12, 30)
+        self.morning.break_end_time = time(13, 30)
+        self.morning.save(_schedule_sync=True)
+
+        params = {
+            "office": self.office.pk,
+            "employee_assignment": self.assignment.pk,
+            "shift": self.morning.pk,
+            "work_date": work_date.isoformat(),
+            "schedule": schedule.pk,
+        }
+        saved_preview = self.client.get(reverse("attendance:schedule-preview"), params).json()
+        self.assertEqual(saved_preview["source"], "saved")
+        self.assertEqual(saved_preview["preview"]["scheduled_break_start"], f"{work_date} 12:00")
+
+        current_preview = self.client.get(
+            reverse("attendance:schedule-preview"),
+            {**params, "refresh_shift_timing": "true"},
+        ).json()
+        self.assertEqual(current_preview["source"], "shift")
+        self.assertEqual(current_preview["preview"]["scheduled_break_start"], f"{work_date} 12:30")
+        self.assertEqual(current_preview["preview"]["scheduled_break_end"], f"{work_date} 13:30")
+
+        url = reverse("attendance:schedule-update", args=[schedule.pk])
+        self.assertContains(self.client.get(url), "Use the current Shift timing for this schedule")
+        data = {
+            **{key: params[key] for key in ("office", "employee_assignment", "shift", "work_date")},
+            "status": EmployeeSchedule.Status.SCHEDULED,
+            "notes": schedule.notes,
+            "refresh_shift_timing": "on",
+        }
+        preview_response = self.client.post(url, {**data, "action": "preview"})
+        self.assertEqual(preview_response.status_code, 200)
+        self.assertContains(preview_response, "12:30")
+        schedule.refresh_from_db()
+        self.assertEqual(timezone.localtime(schedule.scheduled_break_start_at).time(), time(12))
+
+        response = self.client.post(url, {**data, "action": "save"})
+        self.assertEqual(response.status_code, 302)
+        schedule.refresh_from_db()
+        self.assertEqual(timezone.localtime(schedule.scheduled_break_start_at).time(), time(12, 30))
+        self.assertEqual(timezone.localtime(schedule.scheduled_break_end_at).time(), time(13, 30))
+        self.assertFalse(schedule.timing_override)
 
 
 class PreviewTests(ScheduleFormTestBase):
@@ -263,7 +337,7 @@ class PreviewTests(ScheduleFormTestBase):
     def test_preview_of_saved_schedule_uses_the_frozen_snapshot(self):
         schedule = self.make_schedule()
         self.morning.start_time = time(9)
-        self.morning.save()
+        self.morning.save(_schedule_sync=True)
         data = self.preview(schedule=schedule.pk)
         self.assertEqual(data["source"], "saved")
         self.assertEqual(data["preview"]["scheduled_start"], "2026-03-02 08:30")

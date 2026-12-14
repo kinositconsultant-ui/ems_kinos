@@ -280,6 +280,77 @@ class MobilePersistenceTests(KioskFixtureMixin, TestCase):
                 "employee_id": employee_id or self.employee.pk,
             })
 
+    def process_trip(self):
+        from attendance.services.workflow import mark_incomplete_sessions
+        from employee_requests.models import EmployeeRequest
+        from employee_requests.schedule_processing import apply_schedule_processing
+        from employees.models import Employee, EmployeeAssignment
+
+        staff = get_user_model().objects.create_user(username="trip-mobile-hr")
+        staff.groups.add(Group.objects.create(name="Staff HR"))
+        staff.user_permissions.add(*Permission.objects.filter(
+            content_type__app_label="employee_requests",
+            codename__in=("view_employeerequest", "change_employeerequest"),
+        ))
+        employee = Employee.objects.create(employee_id="TRIP-HR", full_name="Mobile test HR")
+        UserEmployeeLink.objects.create(user=staff, employee=employee)
+        EmployeeAssignment.objects.create(
+            employee=employee, position=self.position, start_date=self.today, is_primary=True,
+        )
+        trip = EmployeeRequest.objects.create(
+            employee_assignment=self.assignment, branch=self.office, submitted_by=self.user,
+            request_number="MOBILE-TRIP", request_type=EmployeeRequest.RequestType.BUSINESS_TRIP,
+            status=EmployeeRequest.Status.APPROVED, start_date=self.today, end_date=self.today,
+            travel_destination="Field destination",
+        )
+        apply_schedule_processing(trip, actor_user=staff, office=self.office)
+        return trip, mark_incomplete_sessions
+
+    def capture_trip_event(self, when):
+        with patch("attendance.views.timezone.now", return_value=when):
+            return self.post_verification(result={
+                "employee_id": self.employee.pk, "score": 0.99, "match_result": "matched",
+                "liveness_result": "passed", "liveness_score": 0.99,
+            })
+
+    def test_processed_trip_accepts_mobile_sequence_and_retains_actual_work(self):
+        trip, finalize = self.process_trip()
+        self.assertContains(self.client.get(reverse("attendance:mobile-attendance")), "attendance")
+        times = (
+            self.now, self.now + timedelta(hours=2), self.now + timedelta(hours=3),
+            self.schedule.scheduled_end_at,
+        )
+        for when, action in zip(times, ("check_in", "break_start", "break_end", "check_out")):
+            response = self.capture_trip_event(when)
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()["action"], action)
+        self.assertEqual(finalize(now=self.schedule.scheduled_end_at + timedelta(hours=3)), 0)
+        record = trip.processed_business_trip_attendance.get(schedule=self.schedule)
+        self.assertEqual(record.first_check_in_at, times[0])
+        self.assertEqual(record.last_check_out_at, times[-1])
+        self.assertEqual(record.total_work_minutes, 419)
+        self.assertEqual(record.approved_overtime_minutes, 0)
+        self.assertEqual(record.events.filter(location_status="dynamic", verification_log__isnull=False).count(), 4)
+
+    def test_processed_trip_retains_partial_mobile_evidence_without_penalty(self):
+        trip, finalize = self.process_trip()
+        check_in = self.now + timedelta(minutes=15)
+        response = self.capture_trip_event(check_in)
+        self.assertEqual(response.status_code, 200, response.content)
+        after_closing = self.schedule.scheduled_end_at + timedelta(hours=3)
+        self.assertGreaterEqual(self.capture_trip_event(after_closing).status_code, 400)
+        self.assertEqual(finalize(now=after_closing), 0)
+        record = trip.processed_business_trip_attendance.get(schedule=self.schedule)
+        self.assertEqual(record.first_check_in_at, check_in)
+        self.assertEqual(record.status, AttendanceRecord.Status.LATE)
+        self.assertEqual(record.review_status, AttendanceRecord.ReviewStatus.PENDING)
+        self.assertGreater(record.late_minutes, 0)
+        self.assertFalse(record.is_incomplete)
+        self.assertIn("Business Trip", record.completeness_label)
+        self.assertIn("Late", record.completeness_label)
+        self.assertEqual(record.events.count(), 1)
+        self.assertEqual(record.total_work_minutes, 0)
+
     def test_failed_attempts_keep_actor_and_employee_separate_from_biometrics(self):
         from attendance.services.face_engine import FaceEngineError
         from employees.models import Employee
