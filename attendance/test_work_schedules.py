@@ -840,6 +840,7 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
             ("on time early", (8, 30), (14, 0), (17, 0), 390, -30, False, True),
             ("late and early", (8, 45), (14, 0), (17, 0), 375, -45, True, True),
             ("long break", (8, 30), (14, 30), (17, 30), 390, -30, False, False),
+            ("excess", (8, 30), (14, 0), (19, 0), 510, 90, False, False),
         )
         for offset, (label, check_in, break_in, check_out, total, difference, late, early) in enumerate(cases, 1):
             with self.subTest(label=label):
@@ -854,6 +855,13 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
                 self.assertEqual(record.is_early_departure, early)
                 self.assertEqual(record.punch_facts.final_minutes, total)
                 self.assertEqual(record.duration_difference, difference)
+                expected_label = {
+                    0: "Expected duration met",
+                    -30: "0:30 shortfall",
+                    -45: "0:45 shortfall",
+                    90: "1:30 excess",
+                }
+                self.assertEqual(record.duration_difference_label, expected_label[difference])
                 self.assertEqual(record.approved_overtime_minutes, 0)
 
     def test_late_plus_missing_events_stays_incomplete_with_late_minutes(self):
@@ -881,7 +889,9 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
         self.assertEqual(record.status, AttendanceRecord.Status.INCOMPLETE)
         self.assertEqual(record.punch_facts.missing, ("Break Out",))
         self.assertEqual(record.punch_facts.confirmed_minutes, 180)
+        self.assertEqual(record.work_duration_label, "3:00 confirmed (total provisional)")
         self.assertIsNone(record.duration_difference)
+        self.assertEqual(record.duration_difference_label, "")
         self.assertEqual(record.events.count(), 3)
 
     def test_finalizer_preserves_existing_pending_review_and_flags_invalid_order(self):

@@ -452,23 +452,23 @@ class ShiftSaveEndpointTests(TestCase):
         report_url = reverse("attendance:report-daily")
         filters = {"start_date": self.work_date, "end_date": self.work_date}
 
-        def assert_expected(expected):
+        def assert_expected(expected, label):
             report = self.client.get(report_url, filters)
-            column = report.context["headers"].index("Expected minutes")
-            self.assertEqual(report.context["rows"][0][column], expected)
-            self.assertContains(self.client.get(report_url, {**filters, "export": "csv"}), str(expected))
+            column = report.context["headers"].index("Expected Hours")
+            self.assertEqual(report.context["rows"][0][column], label)
+            self.assertContains(self.client.get(report_url, {**filters, "export": "csv"}), label)
             workbook = load_workbook(BytesIO(self.client.get(report_url, {**filters, "export": "xlsx"}).content), read_only=True)
             try:
                 data_row = next(row for row in workbook.active.values if row and self.hq_assignment.employee.employee_id in row)
-                self.assertEqual(data_row[column], expected)
+                self.assertEqual(data_row[column], timedelta(minutes=expected) if expected is not None else label)
             finally:
                 workbook.close()
 
-        assert_expected(475)
+        assert_expected(475, "7:55")
         EmployeeSchedule.objects.filter(pk=schedule.pk).update(scheduled_break_start_at=None)
-        assert_expected("Unavailable")
+        assert_expected(None, "Unavailable")
         EmployeeSchedule.objects.filter(pk=schedule.pk).update(scheduled_break_start_at=schedule.scheduled_end_at)
-        assert_expected("Unavailable")
+        assert_expected(None, "Unavailable")
 
     def test_preview_excludes_overlaps_and_already_passed_proposed_start(self):
         shift = self.make_timing_shift()

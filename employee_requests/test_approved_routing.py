@@ -381,7 +381,7 @@ class ApprovedRoutingTests(TestCase):
             workbook.close()
         aggregate = self.client.get(reverse("attendance:report-offices"), params)
         self.assertIn("On leave", aggregate.context["headers"])
-        self.assertEqual(aggregate.context["rows"][0][2:], (2, 0, 0, 0, 2, 0, 0, 0, 0))
+        self.assertEqual(aggregate.context["rows"][0][2:], (2, 0, 0, 0, 2, 0, None, 0, 0))
         self.client.force_login(self.employee)
         with patch("core.views.timezone.localdate", return_value=night.work_date):
             dashboard = self.client.get(reverse("dashboard"))
@@ -451,9 +451,9 @@ class ApprovedRoutingTests(TestCase):
         self.assertIsNone(trip_record.duration_difference)
         self.client.force_login(admin)
         report = self.client.get(reverse("attendance:report-daily"), {"start_date": day, "end_date": trip_day})
-        expected = report.context["headers"].index("Expected minutes")
-        difference = report.context["headers"].index("Duration difference")
-        self.assertTrue(all(row[expected] == 480 and row[difference] == "" for row in report.context["rows"]))
+        expected = report.context["headers"].index("Expected Hours")
+        difference = report.context["headers"].index("Duration Difference")
+        self.assertTrue(all(row[expected] == "8:00" and row[difference] == "" for row in report.context["rows"]))
 
     def test_trip_preview_processing_reports_and_finalization(self):
         day = self.day - timedelta(days=7)
@@ -513,6 +513,12 @@ class ApprovedRoutingTests(TestCase):
         for route in ("history", "report-daily", "report-monthly"):
             response = self.client.get(reverse(f"attendance:{route}"), params)
             self.assertContains(response, "Business Trip")
+        report_rows = response.context["rows"]
+        report_headers = response.context["headers"]
+        for row in report_rows:
+            self.assertIsNone(row[report_headers.index("Work Hours")])
+            self.assertEqual(row[report_headers.index("Duration Calculation")], "Unavailable")
+            self.assertEqual(row[report_headers.index("Duration Difference")], "")
         schedule_list = self.client.get(reverse("attendance:schedule-list"), {"duty": "True"})
         self.assertContains(schedule_list, "Business Trip (Published)", count=2)
         daily = reverse("attendance:report-daily")

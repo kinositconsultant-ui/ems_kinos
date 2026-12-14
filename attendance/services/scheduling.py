@@ -419,6 +419,13 @@ def format_local(value, work_date=None) -> str:
     return text
 
 
+def format_attendance_duration(minutes: int) -> str:
+    """Format elapsed whole minutes without wrapping at midnight."""
+    hours, remainder = divmod(abs(minutes), 60)
+    sign = "-" if minutes < 0 else ""
+    return f"{sign}{hours}:{remainder:02d}"
+
+
 def format_minutes(minutes: int | None) -> str:
     if minutes is None:
         return "Unavailable"

@@ -15,6 +15,7 @@ from .services.scheduling import (
     compute_shift_metrics,
     assignment_position_label,
     format_local,
+    format_attendance_duration,
     format_minutes,
     format_working_days,
     overlapping_schedules,
@@ -1009,15 +1010,27 @@ class AttendanceRecord(models.Model):
     def work_duration_label(self):
         facts = self.punch_facts
         if facts.final_minutes is not None:
-            return f"{facts.final_minutes} min"
+            return format_attendance_duration(facts.final_minutes)
         if facts.confirmed_minutes is not None:
-            return f"{facts.confirmed_minutes} min confirmed (total provisional)"
+            return f"{format_attendance_duration(facts.confirmed_minutes)} confirmed (total provisional)"
         if self.is_present and self.last_check_out_at and not facts.issue and not self.is_incomplete:
             from .services.workflow import recorded_events
 
             if not recorded_events(self):
-                return f"{self.total_work_minutes} min (stored summary)"
+                return f"{format_attendance_duration(self.total_work_minutes)} (stored summary)"
         return "Unavailable"
+
+    @property
+    def late_duration_label(self):
+        return format_attendance_duration(self.late_minutes)
+
+    @property
+    def early_departure_duration_label(self):
+        return format_attendance_duration(self.early_leave_minutes)
+
+    @property
+    def overtime_duration_label(self):
+        return format_attendance_duration(self.approved_overtime_minutes)
 
     @property
     def duration_difference(self):
@@ -1033,9 +1046,9 @@ class AttendanceRecord(models.Model):
         if difference is None:
             return ""
         if difference < 0:
-            return f"{-difference} min shortfall"
+            return f"{format_attendance_duration(-difference)} shortfall"
         if difference > 0:
-            return f"{difference} min excess"
+            return f"{format_attendance_duration(difference)} excess"
         return "Expected duration met"
 
     @property

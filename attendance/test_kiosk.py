@@ -610,7 +610,7 @@ class FaceAttendanceKioskTests(KioskFixtureMixin, TestCase):
         self.assertContains(response, "Scheduled Time")
         self.assertContains(response, "Check-in Time")
         self.assertContains(response, "Check-out Time")
-        self.assertContains(response, "Late Minutes")
+        self.assertContains(response, "Late Duration")
         self.assertContains(response, "Attendance Status")
 
     def test_wrong_office_device_is_rejected(self):

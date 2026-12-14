@@ -1,4 +1,8 @@
-from datetime import date, datetime, time
+import csv
+from datetime import date, datetime, time, timedelta
+from io import BytesIO, StringIO
+
+from openpyxl import load_workbook
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
@@ -8,6 +12,8 @@ from django.utils import timezone
 
 from employees.models import Employee, EmployeeAssignment, UserEmployeeLink
 from organization.models import Office, Position
+
+from .services.scheduling import format_attendance_duration
 
 from .models import (
     AttendancePersistenceFailure,
@@ -113,6 +119,112 @@ class AttendanceReportTests(TestCase):
             late_minutes=5,
             total_work_minutes=480,
         )
+
+    def test_duration_formatter(self):
+        for minutes, expected in (
+            (0, "0:00"), (1, "0:01"), (5, "0:05"), (59, "0:59"), (60, "1:00"),
+            (61, "1:01"), (120, "2:00"), (1440, "24:00"), (1500, "25:00"),
+            (9600, "160:00"), (10560, "176:00"), (-163, "-2:43"),
+        ):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(format_attendance_duration(minutes), expected)
+
+    def test_duration_columns_across_html_csv_and_excel(self):
+        record = self.record
+        schedule = record.schedule
+        day = schedule.work_date
+
+        def at(hour, minute=0):
+            return timezone.make_aware(datetime.combine(day, time(hour, minute)))
+
+        EmployeeSchedule.objects.filter(pk=schedule.pk).update(
+            scheduled_start_at=at(8, 30), scheduled_end_at=at(17, 30),
+            scheduled_break_start_at=at(12), scheduled_break_end_at=at(14),
+        )
+        AttendanceRecord.objects.filter(pk=record.pk).update(
+            total_work_minutes=257, late_minutes=45, early_leave_minutes=13,
+        )
+        for kind, timestamp in (
+            (AttendanceEvent.EventType.CHECK_IN, at(9, 15)),
+            (AttendanceEvent.EventType.BREAK_START, at(11)),
+            (AttendanceEvent.EventType.BREAK_END, at(14, 45)),
+            (AttendanceEvent.EventType.CHECK_OUT, at(17, 17)),
+        ):
+            AttendanceEvent.objects.create(
+                attendance_record=record, event_type=kind, occurred_at=timestamp,
+                source=AttendanceEvent.Source.SYSTEM,
+            )
+
+        record.refresh_from_db()
+        self.assertEqual(record.punch_facts.final_minutes, 257)
+        self.assertEqual(record.schedule.scheduled_work_minutes, 420)
+        self.assertEqual(record.duration_difference, -163)
+        headers = ("Work Hours", "Late Duration", "Early Departure Duration", "Expected Hours", "Duration Difference")
+        expected = ("4:17", "0:45", "0:13", "7:00", "2:43 shortfall")
+        filters = {"start_date": str(day), "end_date": str(day)}
+        for report in ("daily", "monthly"):
+            url = reverse(f"attendance:report-{report}")
+            html = self.client.get(url, filters)
+            self.assertContains(html, "Duration format: H:MM (Hours:Minutes)")
+            for header, value in zip(headers, expected):
+                self.assertContains(html, f'<th scope="col">{header}</th>', html=True)
+                self.assertContains(html, f"<td>{value}</td>", html=True)
+
+        csv_response = self.client.get(url, {**filters, "export": "csv"})
+        csv_rows = list(csv.reader(StringIO(csv_response.content.decode("utf-8-sig"))))
+        csv_headers, csv_record = csv_rows[-2:]
+        self.assertEqual(tuple(csv_record[csv_headers.index(header)] for header in headers), expected)
+        excel = self.client.get(url, {**filters, "export": "xlsx"})
+        sheet = load_workbook(BytesIO(excel.content)).active
+        excel_headers = [cell.value for cell in sheet[sheet.max_row - 1]]
+        for header, minutes in zip(headers, (257, 45, 13, 420)):
+            cell = sheet.cell(sheet.max_row, excel_headers.index(header) + 1)
+            self.assertEqual(cell.value, timedelta(minutes=minutes))
+            self.assertEqual(cell.number_format, "[h]:mm")
+        self.assertEqual(sheet.cell(sheet.max_row, excel_headers.index(headers[-1]) + 1).value, expected[-1])
+        record.refresh_from_db()
+        self.assertEqual((record.total_work_minutes, record.late_minutes, record.early_leave_minutes), (257, 45, 13))
+        EmployeeSchedule.objects.filter(pk=schedule.pk).update(scheduled_break_end_at=None)
+        invalid = self.client.get(url, filters)
+        self.assertContains(invalid, "<td>Unavailable</td>", html=True)
+        self.assertNotContains(invalid, "shortfall")
+
+    def test_missing_work_and_zero_indicators_have_distinct_export_cells(self):
+        AttendanceRecord.objects.filter(pk=self.record.pk).update(late_minutes=120)
+        response = self.client.get(
+            reverse("attendance:report-daily"),
+            {"start_date": "2025-02-01", "end_date": "2025-02-01", "export": "xlsx"},
+        )
+        sheet = load_workbook(BytesIO(response.content)).active
+        headers = [cell.value for cell in sheet[sheet.max_row - 1]]
+        row = dict(zip(headers, sheet[sheet.max_row]))
+        self.assertIsNone(row["Work Hours"].value)
+        self.assertEqual(row["Duration Calculation"].value, "Unavailable")
+        self.assertEqual(row["Late Duration"].value, timedelta(hours=2))
+        self.assertEqual(row["Early Departure Duration"].value, timedelta(0))
+        self.assertEqual(row["Early Departure Duration"].number_format, "[h]:mm")
+
+    def test_aggregate_exports_keep_long_totals_and_missing_values_distinct(self):
+        for day in range(2, 22):
+            schedule = EmployeeSchedule.objects.create(
+                employee_assignment=self.assignment, shift=self.shift, work_date=date(2025, 2, day),
+                scheduled_start_at=timezone.make_aware(datetime(2025, 2, day, 9)),
+                scheduled_end_at=timezone.make_aware(datetime(2025, 2, day, 17)),
+            )
+            AttendanceRecord.objects.create(schedule=schedule, status=AttendanceRecord.Status.PRESENT, total_work_minutes=480)
+        AttendanceRecord.objects.filter(pk=self.record.pk).update(status=AttendanceRecord.Status.ON_LEAVE)
+        filters = {"start_date": "2025-02-01", "end_date": "2025-02-28"}
+        for report in ("offices", "employees"):
+            url = reverse(f"attendance:report-{report}")
+            self.assertContains(self.client.get(url, filters), "<td>160:00</td>", html=True)
+            for end_date, expected in (("2025-02-01", None), ("2025-02-28", timedelta(minutes=9600))):
+                response = self.client.get(url, {**filters, "end_date": end_date, "export": "xlsx"})
+                sheet = load_workbook(BytesIO(response.content)).active
+                headers = [cell.value for cell in sheet[sheet.max_row - 1]]
+                cell = sheet.cell(sheet.max_row, headers.index("Total Work Hours") + 1)
+                self.assertEqual(cell.value, expected)
+                if expected is not None:
+                    self.assertEqual(cell.number_format, "[h]:mm")
 
     def test_daily_report_applies_date_filter(self):
         response = self.client.get(
@@ -424,8 +536,8 @@ class AttendanceReportTests(TestCase):
         self.assertNotIn("Review status", details)
         self.assertNotIn("Reviewed by", details)
         self.assertNotIn("Reviewed at", details)
-        self.assertIn("Late (minutes)", details)
-        self.assertEqual(details["Late (minutes)"], self.record.late_minutes)
+        self.assertIn("Late Duration", details)
+        self.assertEqual(details["Late Duration"], "0:15")
         self.assertIn("Remarks", details)
 
     def test_history_late_and_incomplete_preserved(self):

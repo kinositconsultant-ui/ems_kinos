@@ -96,6 +96,7 @@ from .services.scheduling import (
     assignment_position_label,
     build_schedule_snapshot,
     format_local,
+    format_attendance_duration,
     format_minutes,
     holidays_on,
     overlapping_schedules,
@@ -3592,7 +3593,7 @@ class AttendanceRecordListView(ModelListView):
         ("Position", "schedule__employee_assignment__position"), ("Work date", "schedule__work_date"),
         ("Scheduled start", "schedule__scheduled_start_at"), ("Scheduled end", "schedule__scheduled_end_at"),
         ("Check-in", "first_check_in_at"), ("Check-out", "last_check_out_at"),
-        ("Late (min)", "late_minutes"), ("Status", "completeness_label"),
+        ("Late Duration", "late_duration_label"), ("Status", "completeness_label"),
         ("Missing events / evidence", "missing_event_details"), ("Work duration", "work_duration_label"),
     )
     detail_route = "attendance:record-detail"
@@ -3657,7 +3658,7 @@ class TodayAttendanceListView(AttendanceRecordListView):
         ("Scheduled Time", "scheduled_time"),
         ("Check-in Time", "check_in"),
         ("Check-out Time", "check_out"),
-        ("Late Minutes", "late_minutes"),
+        ("Late Duration", "late_duration_label"),
         ("Attendance Status", "completeness_label"),
         ("Missing events / evidence", "missing_event_details"),
         ("Work duration", "work_duration_label"),
@@ -3689,7 +3690,7 @@ class TodayAttendanceListView(AttendanceRecordListView):
                         f"{display_time(schedule.scheduled_start_at)} – {display_time(schedule.scheduled_end_at)}",
                         display_time(record.first_check_in_at),
                         display_time(record.last_check_out_at),
-                        record.late_minutes,
+                        record.late_duration_label,
                         record.completeness_label,
                         record.missing_event_details,
                         record.work_duration_label,
@@ -3704,6 +3705,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
     template_name = "attendance/report.html"
     permission_required = "attendance.view_attendancerecord"
     report_type = "daily"
+    duration_headers = {"Work Hours", "Late Duration", "Early Departure Duration", "Expected Hours", "Total Work Hours"}
     report_titles = {
         "daily": "Daily Attendance Report",
         "monthly": "Monthly Attendance Report",
@@ -3820,7 +3822,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                 trip_count=Count("pk", filter=Q(business_trip_request__isnull=False)),
             ).order_by("schedule__shift__office__office_name")
             return (
-                ("Office code", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Work minutes", "Business Trip", "Early Departure"),
+                ("Office code", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Total Work Hours", "Business Trip", "Early Departure"),
                 [
                     (
                         item["schedule__shift__office__office_code"],
@@ -3831,7 +3833,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                         item["absent_count"],
                         item["leave_count"],
                         item["incomplete_count"],
-                        item["total_work_minutes"] or 0,
+                        item["total_work_minutes"],
                         item["trip_count"],
                         item["early_count"],
                     )
@@ -3856,7 +3858,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             "schedule__employee_assignment__employee__employee_id"
         )
         return (
-            ("Employee code", "Employee", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Work minutes", "Business Trip", "Early Departure"),
+            ("Employee code", "Employee", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Total Work Hours", "Business Trip", "Early Departure"),
             [
                 (
                     item["schedule__employee_assignment__employee__employee_id"],
@@ -3868,7 +3870,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                     item["absent_count"],
                     item["leave_count"],
                     item["incomplete_count"],
-                    item["total_work_minutes"] or 0,
+                    item["total_work_minutes"],
                     item["trip_count"],
                     item["early_count"],
                 )
@@ -3919,6 +3921,18 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         parts.append(f"Authorized scope applied: yes")
         return parts
 
+    def display_rows(self, headers, rows):
+        return [
+            tuple(
+                format_attendance_duration(value) if self.is_duration(header, value) else value
+                for header, value in zip(headers, row)
+            )
+            for row in rows
+        ]
+
+    def is_duration(self, header, value):
+        return header in self.duration_headers and isinstance(value, int)
+
     def csv_response(self, headers, rows, form):
         response = HttpResponse(content_type="text/csv; charset=utf-8")
         response["Content-Disposition"] = (
@@ -3932,7 +3946,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         writer.writerow([])
         writer.writerow(headers)
         writer.writerows(
-            [[self.csv_value(value) for value in row] for row in rows]
+            [[self.csv_value(value) for value in row] for row in self.display_rows(headers, rows)]
         )
         return response
 
@@ -3962,7 +3976,12 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         row_num += 1
         for row in rows:
             for col, value in enumerate(row, start=1):
-                cell = ws.cell(row=row_num, column=col, value=self.xlsx_cell_value(value))
+                cell = ws.cell(row=row_num, column=col)
+                if self.is_duration(headers[col - 1], value):
+                    cell.value = value / 1440
+                    cell.number_format = "[h]:mm"
+                else:
+                    cell.value = self.xlsx_cell_value(value)
                 if hasattr(value, "year") and hasattr(value, "month") and hasattr(value, "day") and not hasattr(value, "hour"):
                     cell.number_format = "yyyy-mm-dd"
                 elif hasattr(value, "hour") and hasattr(value, "year"):
@@ -4019,8 +4038,8 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             headers = (
                 "Work date", "Employee code", "Employee", "Office code", "Office",
                 "Check-in", "Break Out", "Break In", "Check-out",
-                "Work minutes", "Late minutes", "Status", "Early minutes", "Required events", "Missing events / evidence",
-                "Duration calculation", "Expected minutes", "Duration difference",
+                "Work Hours", "Late Duration", "Status", "Early Departure Duration", "Required Events", "Missing Events / Evidence",
+                "Duration Calculation", "Expected Hours", "Duration Difference",
             )
             records = records.prefetch_related(Prefetch(
                 "events",
@@ -4040,7 +4059,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         context = self.get_context_data(
             report_form=form,
             headers=headers,
-            rows=rows,
+            rows=self.display_rows(headers, rows),
             report_title=self.report_titles[self.report_type],
             report_type=self.report_type,
             result_count=len(rows),
@@ -4064,9 +4083,9 @@ class AttendanceRecordDetailView(ModelDetailView):
         ("Scheduled start", "schedule__scheduled_start_at"),
         ("Scheduled end", "schedule__scheduled_end_at"),
         ("First check-in", "first_check_in_at"), ("Last check-out", "last_check_out_at"),
-        ("Working duration", "work_duration_label"), ("Late (minutes)", "late_minutes"),
-        ("Early leave (minutes)", "early_leave_minutes"),
-        ("Approved overtime (minutes)", "approved_overtime_minutes"),
+        ("Working duration", "work_duration_label"), ("Late Duration", "late_duration_label"),
+        ("Early Departure Duration", "early_departure_duration_label"),
+        ("Approved Overtime Duration", "overtime_duration_label"),
         ("Status", "completeness_label"), ("Required events", "event_completeness_label"),
         ("Missing events / evidence", "missing_event_details"), ("Review", "get_review_status_display"),
         ("Duration difference", "duration_difference_label"), ("Leave type code", "leave_type_code"), ("Remarks", "remarks"),
