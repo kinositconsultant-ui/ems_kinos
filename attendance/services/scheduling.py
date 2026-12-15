@@ -6,13 +6,15 @@ aware datetimes for one work date, in the office timezone (Asia/Dili by default)
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 import logging
+from threading import RLock
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
-from django.db import connection, transaction
+from django.db import connection, connections, transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
@@ -233,6 +235,42 @@ def overlapping_schedules(employee_id, start_at, end_at, exclude_pk=None, exclud
     if exclude_pk__in:
         queryset = queryset.exclude(pk__in=list(exclude_pk__in))
     return queryset
+
+
+_shared_cache_gate = RLock()
+
+
+@contextmanager
+def schedule_access():
+    """Shared-cache SQLite table locks bypass busy_timeout, even for readers.
+
+    Serialize cooperating operations through commit. Keep biometric checks and
+    the preflight decision outside this gate. File databases use SQLite's
+    writer reservation and PostgreSQL uses row locks.
+    """
+    if connection.vendor == "sqlite" and "cache=shared" in str(connection.settings_dict["NAME"]):
+        with _shared_cache_gate:
+            yield
+    else:
+        yield
+
+
+@contextmanager
+def schedule_atomic():
+    """Keep the shared-cache guard until the database transaction exits."""
+    with schedule_access(), transaction.atomic():
+        yield
+
+
+def lock_base_rows(queryset):
+    """Lock the mutable row only. Joined placement data is read-only here."""
+    locked = queryset.select_for_update()
+    db = connections[locked.db]  # Resolve via the write router.
+    if db.features.has_select_for_update_of:
+        if not db.in_atomic_block and db.get_autocommit():
+            raise transaction.TransactionManagementError("Row locks require a transaction.")
+        return locked.using(db.alias).select_for_update(of=("self",))
+    return locked.using(db.alias)
 
 
 def lock_sqlite_schedule_writer():

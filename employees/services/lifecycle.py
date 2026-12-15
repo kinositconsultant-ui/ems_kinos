@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 from django.core.exceptions import ValidationError
-from django.db import connection, transaction
+from django.db import connection
 from django.db.models import Q
 from django.utils import timezone
 
@@ -20,7 +20,9 @@ from attendance.services.scheduling import (
     generate_schedules_for_shift,
     holidays_on,
     lock_schedule_scope,
+    lock_base_rows,
     lock_sqlite_schedule_writer,
+    schedule_atomic,
     overlapping_schedules,
 )
 from audittrail.models import AuditLog
@@ -68,7 +70,7 @@ def lock_employee_schedule_scope(employee_id, *, extra_office_ids=()):
     Employee.objects.select_for_update(**employee_lock).get(pk=employee_id)
 
 
-@transaction.atomic
+@schedule_atomic()
 def save_employee_assignment(
     assignment,
     *,
@@ -179,7 +181,7 @@ def effective_primary_assignments(employee, on_date=None, *, lock=False):
         "position__office", "position__department", "employee",
     ).order_by("pk")
     if lock:
-        queryset = queryset.select_for_update()
+        queryset = lock_base_rows(queryset)
     return list(queryset)
 
 
@@ -391,7 +393,7 @@ def _restore_operation_schedules(operation, assignment, actor_user, now):
         "previous_shift__office",
     ).order_by("schedule_id", "pk")
     for event in events:
-        schedule = EmployeeSchedule.objects.select_for_update().select_related(
+        schedule = lock_base_rows(EmployeeSchedule.objects.all()).select_related(
             "employee_assignment__employee",
             "employee_assignment__position__office",
             "employee_assignment__position__department",
@@ -510,7 +512,7 @@ def _merge_lifecycle_result(target, source):
 
 def _prepare_future_assignment_schedules(employee, actor_user, today):
     result = LifecycleResult()
-    assignments = EmployeeAssignment.objects.select_for_update().filter(
+    assignments = lock_base_rows(EmployeeAssignment.objects.all()).filter(
         employee=employee,
         is_primary=True,
         start_date__gt=today,
@@ -548,7 +550,7 @@ def _prepare_future_assignment_schedules(employee, actor_user, today):
     return result
 
 
-@transaction.atomic
+@schedule_atomic()
 def transition_employee_state(employee, *, previous_state=None, actor_user=None, ip_address=None):
     """Reconcile schedules for an already-saved employee transition atomically."""
     now = timezone.now()
@@ -805,7 +807,7 @@ def _cancel_assignment_schedules(assignment, effective_start, now, actor_user):
     return cancelled
 
 
-@transaction.atomic
+@schedule_atomic()
 def deactivate_employee(employee_id, *, actor_user=None, ip_address=None):
     lock_employee_schedule_scope(employee_id)
     employee = Employee.objects.select_for_update().get(pk=employee_id)
@@ -825,7 +827,7 @@ def deactivate_employee(employee_id, *, actor_user=None, ip_address=None):
     return employee, result
 
 
-@transaction.atomic
+@schedule_atomic()
 def activate_employee(employee_id, *, actor_user=None, ip_address=None):
     lock_employee_schedule_scope(employee_id)
     employee = Employee.objects.select_for_update().get(pk=employee_id)

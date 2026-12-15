@@ -16,6 +16,7 @@ from django.test import Client, TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from audittrail.models import AuditLog
 from employees.models import Employee, EmployeeAssignment, UserEmployeeLink
 from organization.models import Office, Position
 
@@ -199,6 +200,64 @@ class KioskFixtureMixin:
 
 class ConcurrentKioskCaptureTests(KioskFixtureMixin, TransactionTestCase):
     def test_simultaneous_verified_scans_store_one_check_in(self):
+        self.assert_concurrent_event([], "check_in")
+
+    def test_finalization_after_preflight_prevents_check_in(self):
+        from .services.workflow import mark_incomplete_sessions
+
+        gate = Barrier(2)
+
+        def decide(*args, **kwargs):
+            event = decide_next_event(*args, **kwargs)
+            if not connection.in_atomic_block:
+                gate.wait(timeout=10)
+                gate.wait(timeout=10)
+            return event
+
+        def finalize():
+            try:
+                gate.wait(timeout=10)
+                count = mark_incomplete_sessions(now=self.schedule.scheduled_end_at + timedelta(hours=3))
+                gate.wait(timeout=10)
+                return count
+            finally:
+                connections.close_all()
+
+        with (
+            patch("attendance.views.decide_next_event", side_effect=decide),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            task = pool.submit(finalize)
+            response = self._post_capture(now=self.now)
+            self.assertEqual(task.result(timeout=10), 1)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["stage"], "schedule")
+        self.assertEqual(AttendanceRecord.objects.get().status, AttendanceRecord.Status.ABSENT)
+        self.assertFalse(AttendanceEvent.objects.exists())
+
+    def test_unrelated_integrity_error_is_not_a_duplicate(self):
+        from django.db import IntegrityError
+
+        with patch.object(AttendanceEvent, "save", side_effect=IntegrityError("synthetic failure")):
+            response = self._post_capture(now=self.now)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["stage"], "attendance")
+        self.assertFalse(AttendanceEvent.objects.exists())
+        self.assertFalse(AttendanceRecord.objects.exists())
+
+    def test_simultaneous_break_out(self):
+        self.assert_concurrent_event(["check_in"], "break_start")
+
+    def test_simultaneous_break_in(self):
+        self.assert_concurrent_event(["check_in", "break_start"], "break_end")
+
+    def test_simultaneous_check_out(self):
+        self.assert_concurrent_event(["check_in", "break_start", "break_end"], "check_out")
+
+    def test_simultaneous_final_check_out(self):
+        self.assert_concurrent_event(["check_in"], "check_out", final=True)
+
+    def assert_concurrent_event(self, previous, expected, *, final=False):
         preflight = Barrier(2)
 
         def decide(*args, **kwargs):
@@ -213,6 +272,7 @@ class ConcurrentKioskCaptureTests(KioskFixtureMixin, TransactionTestCase):
             try:
                 return client.post(reverse("attendance:kiosk-verify"), {
                     "device_id": self.device.pk, "image": self._encoded_image(),
+                    **({"attendance_action": "check_out"} if final else {}),
                 })
             finally:
                 connections.close_all()
@@ -221,6 +281,16 @@ class ConcurrentKioskCaptureTests(KioskFixtureMixin, TransactionTestCase):
             "employee_id": self.employee.pk, "match_result": "matched", "match_score": 0.99,
             "liveness_result": "passed", "liveness_score": 0.99,
         }
+        for kind in previous:
+            with (
+                patch("attendance.views.verify_attendance_frame", return_value=verified),
+                patch("attendance.views.timezone.now", return_value=self.now),
+            ):
+                response = self.client.post(reverse("attendance:kiosk-verify"), {
+                    "device_id": self.device.pk, "image": self._encoded_image(),
+                })
+            self.assertEqual(response.json().get("action"), kind, response.content)
+            self.now += timedelta(minutes=5)
         with (
             patch("attendance.views.verify_attendance_frame", return_value=verified),
             patch("attendance.views.timezone.now", return_value=self.now),
@@ -231,7 +301,16 @@ class ConcurrentKioskCaptureTests(KioskFixtureMixin, TransactionTestCase):
             responses = {response.status_code: response.json() for response in (task.result(timeout=10) for task in requests)}
         self.assertEqual(set(responses), {200, 409}, responses)
         self.assertEqual(responses[409]["stage"], "duplicate")
-        self.assertEqual(list(AttendanceEvent.objects.values_list("event_type", flat=True)), ["check_in"])
+        self.assertEqual(AuditLog.objects.filter(entity_type="AttendanceEvent").count(), len(previous) + 1)
+        self.assertEqual(responses[200]["action"], expected)
+        self.assertEqual(AttendanceRecord.objects.count(), 1)
+        self.assertEqual(FaceVerificationLog.objects.count(), len(previous) + 2)
+        self.assertEqual(FaceVerificationLog.objects.filter(event_type=expected).count(), 2)
+        self.assertEqual(FaceVerificationLog.objects.exclude(failure_reason="").count(), 1)
+        self.assertEqual(
+            list(AttendanceEvent.objects.order_by("occurred_at").values_list("event_type", flat=True)),
+            [*previous, expected],
+        )
 
 
 class FaceAttendanceKioskTests(KioskFixtureMixin, TestCase):

@@ -4,7 +4,6 @@ from copy import copy
 from dataclasses import dataclass
 
 from django.core.exceptions import ValidationError
-from django.db import connection, transaction
 from django.utils import timezone
 
 from attendance.models import (
@@ -19,7 +18,9 @@ from attendance.services.scheduling import (
     holidays_on,
     individual_timing_reason,
     lock_schedule_scope,
+    lock_base_rows,
     lock_sqlite_schedule_writer,
+    schedule_atomic,
     _recurrence_exclusion,
 )
 from audittrail.models import AuditLog
@@ -204,7 +205,7 @@ def check_deactivation_schedule_recovery(
     )
 
 
-@transaction.atomic
+@schedule_atomic()
 def recover_deactivation_cancelled_schedule(
     schedule_id,
     *,
@@ -257,8 +258,7 @@ def recover_deactivation_cancelled_schedule(
     ).first()
     if event is None:
         raise ValidationError({"schedule": "This schedule has no recoverable deactivation record."})
-    row_lock = {"of": ("self",)} if connection.vendor == "postgresql" else {}
-    schedule = EmployeeSchedule.objects.select_for_update(**row_lock).select_related(
+    schedule = lock_base_rows(EmployeeSchedule.objects.all()).select_related(
         "employee_assignment__employee",
         "employee_assignment__position__office",
         "employee_assignment__position__department",
@@ -327,7 +327,7 @@ def recover_deactivation_cancelled_schedule(
     return candidate
 
 
-@transaction.atomic
+@schedule_atomic()
 def recover_legacy_cancelled_schedule(
     schedule_id,
     *,
@@ -339,8 +339,7 @@ def recover_legacy_cancelled_schedule(
     lock_sqlite_schedule_writer()
     schedule = EmployeeSchedule.objects.select_related("shift__office").get(pk=schedule_id)
     lock_schedule_scope(schedule.shift.office_id)
-    row_lock = {"of": ("self",)} if connection.vendor == "postgresql" else {}
-    schedule = EmployeeSchedule.objects.select_for_update(**row_lock).select_related(
+    schedule = lock_base_rows(EmployeeSchedule.objects.all()).select_related(
         "employee_assignment__employee",
         "employee_assignment__position__office",
         "employee_assignment__position__department",

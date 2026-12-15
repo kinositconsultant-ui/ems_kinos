@@ -9,7 +9,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from attendance.models import AttendanceEvent, AttendanceRecord, EmployeeSchedule, FaceVerificationLog
-from attendance.services.scheduling import holidays_on
+from attendance.services.scheduling import holidays_on, schedule_access
 from attendance.services.workflow import AUTOMATIC_ABSENCE_NOTE
 from audittrail.models import AuditLog
 from audittrail.services import log_action
@@ -363,6 +363,7 @@ def build_schedule_processing_preview(request_record, *, actor_user=None, record
     return preview
 
 
+@schedule_access()
 def apply_schedule_processing(request_record, *, actor_user, office, ip_address=None, fingerprint=""):
     from django.core.exceptions import PermissionDenied
     from django.db import transaction as db_transaction

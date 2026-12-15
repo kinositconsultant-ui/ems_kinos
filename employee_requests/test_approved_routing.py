@@ -1,4 +1,5 @@
 import csv
+from tempfile import TemporaryDirectory
 from datetime import datetime, time, timedelta
 from io import BytesIO, StringIO
 from unittest.mock import patch
@@ -6,7 +7,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from django.db.models import ProtectedError
@@ -220,6 +221,8 @@ class ApprovedRoutingTests(TestCase):
         }).status_code, 403)
 
     def test_all_leave_categories_follow_the_shared_workflow(self):
+        media = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=media))
         admin = get_user_model().objects.create_superuser(username="leave-config-admin")
         for offset, (category, _) in enumerate(LeaveType.Category.choices, 1):
             with self.subTest(category=category):

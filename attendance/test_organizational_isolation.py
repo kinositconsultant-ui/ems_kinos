@@ -1,9 +1,10 @@
+from tempfile import TemporaryDirectory
 from datetime import timedelta
 from io import BytesIO
 
 from django.contrib.auth.models import Group, Permission
 from django.core.files.base import ContentFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from openpyxl import load_workbook
@@ -59,6 +60,31 @@ class OrganizationalIsolationTests(TestCase):
     def role_cases(self):
         return [(self.hr, (0, 1)), (self.director, (0, 1)), (self.xefe, (0,)),
                 (self.employee, (0,)), *((user, (2,)) for user in self.branch_b_users)]
+
+    def test_configured_scope_for_administrators_executives_and_hr_office(self):
+        from attendance.views import _scope_attendance_record_queryset
+        from organization.forms import DepartmentForm, PositionForm
+        from organization.models import InstitutionProfile
+
+        InstitutionProfile.objects.get_or_create(
+            pk=1, defaults={"name": "Synthetic", "institution_code": "TEST"},
+        )
+        users = [(self.superuser, 3), (self.it_admin, 3)]
+        for role in ("Ministro", "Vice", "HR Office"):
+            user = fixtures._user("scope-" + role, self.emp_a)
+            user.groups.add(Group.objects.get_or_create(name=role)[0])
+            users.append((user, 2 if role == "HR Office" else 3))
+        for enabled in (False, True):
+            with self.settings(EXECUTIVE_SINGLE_INSTITUTION_SCOPE=enabled):
+                for user, count in users:
+                    with self.subTest(user=user.username, enabled=enabled):
+                        if not enabled and user.username in ("scope-Ministro", "scope-Vice"):
+                            count = 0
+                        records = _scope_attendance_record_queryset(user, AttendanceRecord.objects.all())
+                        self.assertSetEqual(set(records), set(self.records[:count]))
+                        departments = [self.dept_a1, self.dept_a2, self.dept_b1][:count]
+                        for form, field in ((PositionForm, "department"), (DepartmentForm, "parent_department")):
+                            self.assertSetEqual(set(form(user=user).fields[field].queryset), set(departments))
 
     def test_attendance_lists_details_and_filter_choices(self):
         for user, allowed in self.role_cases():
@@ -237,6 +263,8 @@ class OrganizationalIsolationTests(TestCase):
                         self.assertEqual(response.status_code, 404)
 
     def test_certification_download_authorizes_employee_scope(self):
+        media = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=media))
         certification = EmployeeCertification.objects.create(
             employee=self.emp_a2, certificate_name="Synthetic certificate"
         )

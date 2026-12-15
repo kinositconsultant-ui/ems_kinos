@@ -4,13 +4,14 @@ from threading import Barrier
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
-from django.db import connections, transaction
+from django.db import connections
 from django.db.models import Count
 from django.test import Client, TransactionTestCase
 from django.urls import reverse
 from attendance import test_kiosk, test_schedule_recovery, test_shift_save_atomicity
 from attendance.models import AttendanceDevice, AttendanceEvent, AttendancePolicy, AttendanceRecord, EmployeeSchedule
 from attendance.services.schedule_recovery import recover_legacy_cancelled_schedule
+from attendance.services.scheduling import schedule_atomic
 from attendance.services.workflow import mark_incomplete_sessions
 from employee_requests.schedule_processing import apply_schedule_processing
 from employee_requests import test_approved_routing
@@ -156,7 +157,7 @@ class EmployeeScheduleRaceTests(TransactionTestCase):
         Employee.objects.filter(pk=employee.pk).update(automatic_schedule_enabled=True,automatic_schedule_shift=fixture.shift)
         deactivate_employee(employee.pk,actor_user=admin)
         def generate():
-            with transaction.atomic():
+            with schedule_atomic():
                 lock_employee_schedule_scope(employee.pk)
                 return generate_contract_schedules(Employee.objects.get(pk=employee.pk),actor_user=admin)
         concurrently(lambda: activate_employee(employee.pk,actor_user=admin),generate)

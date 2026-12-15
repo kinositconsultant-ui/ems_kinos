@@ -78,6 +78,19 @@ class EmployeeLifecycleTests(TestCase):
         schedule.save()
         return schedule
 
+    def test_lock_primary_assignment_with_optional_department(self):
+        from organization.models import Department
+
+        department = Department.objects.create(
+            office=self.office, department_name="Finance", department_code="FIN",
+        )
+        for value in (None, department):
+            with self.subTest(department=value):
+                Position.objects.filter(pk=self.position.pk).update(department=value)
+                locked, = effective_primary_assignments(self.employee, self.today, lock=True)
+                self.assertEqual(locked.pk, self.assignment.pk)
+                self.assertEqual(locked.position.department, value)
+
     def make_admin(self):
         user = get_user_model().objects.create_superuser(
             username="lifecycle-admin",
@@ -552,9 +565,18 @@ class EmployeeLifecycleTests(TestCase):
         self.assignment.refresh_from_db()
         self.assertEqual(self.assignment.start_date, self.today - timedelta(days=10))
 
-    def test_edit_existing_future_assignment_reconciles_without_self_overlap(self):
+    @patch("django.utils.timezone.now", return_value=datetime(2026, 12, 15, 9, tzinfo=ZoneInfo("Asia/Dili")))
+    def test_edit_existing_future_assignment_reconciles_without_self_overlap(self, clock):
+        self.enterContext(timezone.override(ZoneInfo("Asia/Dili")))
+        self.today = timezone.localdate()
+        Employee.objects.filter(pk=self.employee.pk).update(
+            contract_start_date=date(2026, 12, 1), contract_end_date=date(2026, 12, 31),
+        )
+        self.employee.refresh_from_db()
+        self.assignment.start_date = date(2026, 12, 1)
+        self.assignment.save(update_fields=["start_date"])
         self.client.force_login(self.make_admin())
-        start = self.today + timedelta(days=4)
+        start = date(2026, 12, 18)  # Friday, followed by two non-working days.
         self.assignment.end_date = start - timedelta(days=1)
         self.assignment.save(update_fields=["end_date"])
         destination = EmployeeAssignment.objects.create(
@@ -578,6 +600,7 @@ class EmployeeLifecycleTests(TestCase):
         }
         response = self.client.post(url, data)
         self.assertEqual(response.status_code, 302, response.context and response.context["form"].errors)
+        self.assertFalse(schedules.filter(work_date__in=[date(2026, 12, 19), date(2026, 12, 20)]).exists())
         first = schedules.get(work_date=start)
         self.assertEqual(first.shift_id, shift.pk)
         self.assertEqual(first.scheduled_work_minutes, 480)

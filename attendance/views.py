@@ -29,7 +29,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.signing import BadSignature, Signer
 from django.core.paginator import Paginator
 from django.db import DatabaseError, IntegrityError, connection, transaction
-from django.db.models import Count, Exists, F, OuterRef, Prefetch, Q, Sum
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q, Sum
 from django.db.models.deletion import ProtectedError
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -88,6 +88,8 @@ from .services.scheduling import (
     apply_shift_timing_plan,
     lock_schedule_scope,
     lock_sqlite_schedule_writer,
+    schedule_access,
+    schedule_atomic,
     schedule_audit_timing,
     schedule_timing_values,
     shift_schedule_plan,
@@ -877,6 +879,11 @@ class ShiftSaveMixin:
             self.object, actor_user=self.request.user, **sync_options,
         )
 
+    @schedule_access()
+    def post(self, request, *args, **kwargs):
+        # ShiftForm reads schedule usage before validation and before the write transaction.
+        return super().post(request, *args, **kwargs)
+
     def form_valid(self, form):
         self.schedule_plan = []
         self.previous_shift = None
@@ -1215,6 +1222,7 @@ class ScheduleUpdateView(ScheduleFormMixin, ModelUpdateView):
         "employee_assignment__employee", "employee_assignment__position", "shift__office"
     )
 
+    @schedule_access()
     def post(self, request, *args, **kwargs):
         schedule = self.get_object()
         source_office_id = schedule.shift.office_id
@@ -3106,6 +3114,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
             policy = attendance_policy_for_schedule(schedule, record)
             requested_action = request.POST.get("attendance_action")
             preflight_event = decide_next_event(schedule, record, now, policy, requested_action=requested_action)
+            log_type = preflight_event
         except AmbiguousAttendancePolicy as exc:
             return reject(EventRejected("policy", str(exc)))
         except EventRejected as rejection:
@@ -3178,9 +3187,8 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         existing_record_id = record.pk if record is not None else None
         expected_event_type = ""
         try:
-            with transaction.atomic():
-                if connection.vendor == "sqlite":
-                    EmployeeSchedule.objects.filter(pk__isnull=True).update(status=F("status"))
+            with schedule_atomic():
+                lock_sqlite_schedule_writer()
                 employee_lock = {"no_key": True} if connection.vendor == "postgresql" else {}
                 Employee.objects.select_for_update(**employee_lock).get(pk=employee.pk)
                 locked_schedule = EmployeeSchedule.objects.select_for_update().get(pk=schedule.pk)
@@ -3196,6 +3204,10 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                         shift__office_id=attendance_scope.office_id,
                     ).exists():
                         raise EventRejected("schedule", "This schedule is no longer eligible for attendance at this office.")
+                    # Final Check Out can mark a session incomplete. Recognize the
+                    # exact punch before the generic finalized-session rejection.
+                    if record and record.events.filter(event_type=preflight_event).exists():
+                        raise EventRejected("duplicate", f"{LABELS[preflight_event]} is already recorded.")
                     policy = attendance_policy_for_schedule(locked_schedule, record)
                     event_type = decide_next_event(
                         locked_schedule, record, now, policy, requested_action=requested_action,
@@ -3204,7 +3216,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                     if timezone.now() >= closes:
                         raise EventRejected("schedule", "The operational window for this schedule has ended.")
                     if event_type != preflight_event:
-                        raise EventRejected("duplicate", "Attendance changed during verification. Scan again.")
+                        raise EventRejected("schedule", "Attendance changed during verification. Scan again.")
                     expected_event_type = event_type
                 except AmbiguousAttendancePolicy as exc:
                     rejection = EventRejected("policy", str(exc))
@@ -3338,12 +3350,6 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                         reason=f"{LABELS[event_type]} recorded via {'mobile' if getattr(self, 'mobile_mode', False) else 'kiosk'}.",
                         ip_address=request.META.get("REMOTE_ADDR"),
                     )
-        except IntegrityError:
-            return self._json_error(
-                "This event was just recorded by another request. No duplicate was stored.",
-                409,
-                stage="duplicate",
-            )
         except (DatabaseError, ValidationError, InvalidOperation) as exc:
             logger.exception(
                 "Attendance persistence failure incident %s at stage %s for employee %s schedule %s verification_log %s channel %s",

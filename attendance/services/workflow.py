@@ -17,7 +17,7 @@ from datetime import UTC, datetime, time, timedelta
 from django.db.models import F, Max, Q
 from django.utils import timezone
 
-from attendance.services.scheduling import AmbiguousAttendancePolicy, office_timezone, policy_for
+from attendance.services.scheduling import AmbiguousAttendancePolicy, office_timezone, policy_for, schedule_access
 
 CHECK_IN = "check_in"
 BREAK_OUT = "break_start"
@@ -159,6 +159,7 @@ def schedule_attendance_eligibility():
     )
 
 
+@schedule_access()
 def schedule_candidates(employee, device, now):
     """Published schedules for this employee/device whose attendance window includes ``now``."""
     from attendance.models import AttendancePolicy, AttendanceRecord, EmployeeSchedule
@@ -421,6 +422,7 @@ def finalization_outcome(record):
     return status.ABSENT, None
 
 
+@schedule_access()
 def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=None):
     """Reconcile ended published schedules within optional inclusive work-date bounds."""
     from django.db import connection, transaction

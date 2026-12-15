@@ -112,6 +112,8 @@ class EmployeeSelfServiceTests(TestCase):
         self.assertIn(response.status_code, {403, 404})
 
     def test_employee_can_upload_owned_certificate(self):
+        media = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=media))
         self.employee_group.name = "Employess"
         self.employee_group.save(update_fields=["name"])
         self.employee_group.permissions.add(Permission.objects.get(codename="delete_employeecertification"))
