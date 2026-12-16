@@ -457,3 +457,185 @@ class AttendanceThresholdMigrationTests(ScheduleFixture, TransactionTestCase):
             )
         finally:
             migrate_to(("attendance", "0018_employeeschedule_cancellation_reason_and_more"))
+
+
+class HolidayPrecedenceTests(ScheduleFixture, TestCase):
+    def setUp(self):
+        from attendance.models import Holiday
+
+        self.make_base()
+        self.schedule = self.make_schedule()
+        self.policy = AttendancePolicy.objects.create(
+            office=self.office, policy_name="Closing", effective_from=WORK_DATE,
+            closing_after_end_minutes=30,
+        )
+        self.holiday = Holiday.objects.create(name="Monday", start_date=WORK_DATE, end_date=WORK_DATE)
+
+    def test_published_verification(self):
+        with self.assertRaisesMessage(EventRejected, "Today is a holiday"):
+            decide_next_event(self.schedule, None, at(WORK_DATE, 9), self.policy)
+
+    def test_recordless(self):
+        for dry in (True, False):
+            self.assertEqual(mark_incomplete_sessions(now=at(WORK_DATE, 20), dry_run=dry), 0)
+        self.assertFalse(AttendanceRecord.objects.exists())
+
+    def test_scope_dates_and_lifecycle(self):
+        tomorrow = WORK_DATE + timedelta(days=1)
+        other = self.make_schedule(work_date=tomorrow)
+        self.assertEqual(self.schedule.schedule_status_label, "Holiday")
+        self.assertEqual(other.schedule_status_label, "Published")
+        self.holiday.end_date = tomorrow
+        self.holiday.office = self.other_office
+        self.holiday.holiday_type = "office"
+        self.holiday.save()
+        self.assertEqual(self.schedule.schedule_status_label, "Published")
+        self.holiday.office = self.office
+        self.holiday.save()
+        self.assertEqual(other.schedule_status_label, "Holiday")
+        self.assertEqual(self.schedule.schedule_status_label, "Holiday")
+        self.holiday.start_date = tomorrow
+        self.holiday.save()
+        self.assertEqual(self.schedule.schedule_status_label, "Published")
+        self.assertEqual(decide_next_event(self.schedule, None, at(WORK_DATE, 9), self.policy), CHECK_IN)
+        self.holiday.is_active = False
+        self.holiday.save()
+        self.assertEqual(other.schedule_status_label, "Published")
+        self.holiday.is_active = True
+        self.holiday.save()
+        self.assertEqual(other.schedule_status_label, "Holiday")
+        self.holiday.delete()
+        self.assertEqual(other.schedule_status_label, "Published")
+
+    def test_missing_policy_and_partial_evidence(self):
+        self.policy.delete()
+        with patch("attendance.services.workflow.attendance_policy_for_schedule") as lookup:
+            self.assertEqual(mark_incomplete_sessions(now=at(WORK_DATE, 20)), 0)
+            lookup.assert_not_called()
+        record = AttendanceRecord.objects.create(schedule=self.schedule, first_check_in_at=at(WORK_DATE, 9))
+        event = AttendanceEvent.objects.create(
+            attendance_record=record, event_type=CHECK_IN, occurred_at=record.first_check_in_at, source="system",
+        )
+        original = record.status
+        self.assertEqual(mark_incomplete_sessions(now=at(WORK_DATE, 20)), 0)
+        record.refresh_from_db()
+        self.assertEqual(record.status, original)
+        self.assertIn("Holiday", record.completeness_label)
+        self.assertEqual(record.events.get().pk, event.pk)
+
+    def test_rolling_limits(self):
+        from django.core.management.base import CommandError
+        from attendance.management.commands.mark_incomplete_attendance import rolling_window
+
+        now = at(WORK_DATE, 0).astimezone(ZoneInfo("UTC"))
+        self.assertEqual(rolling_window(now, "Asia/Dili", 3, 0, 0), (WORK_DATE - timedelta(days=2), WORK_DATE))
+        self.assertEqual(rolling_window(now, "Asia/Dili", 7, 2, 2881), (WORK_DATE - timedelta(days=6), WORK_DATE))
+        with self.assertRaises(CommandError):
+            rolling_window(now, "Asia/Dili", 3, 0, 2881)
+        with self.assertRaises(CommandError):
+            rolling_window(now, "Invalid/Zone", 5, 0, 60)
+
+    def test_launcher_bounds_and_failure_log(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from scripts import run_attendance_finalization as launcher
+
+        with TemporaryDirectory() as root:
+            Path(root, "unmigrated.sqlite3").touch()
+            args = ["launcher", "--isolated-test-root", root, "--dry-run"]
+            with patch("sys.argv", args + ["--start-date", "2026-03-02", "--end-date", "2026-03-03"]), \
+                    patch.object(launcher.subprocess, "run", return_value=SimpleNamespace(returncode=7)) as run:
+                self.assertEqual(launcher.main(), 7)
+                self.assertEqual(run.call_args.args[0][-5:], ["--start-date", "2026-03-02", "--end-date", "2026-03-03", "--dry-run"])
+            self.assertIn("Exit code 7", Path(root, "attendance_finalization.log").read_text())
+            for invalid in ([], ["--start-date", "2026-03-02"], ["--rolling-days", "0"],
+                            ["--start-date", "2026-03-02", "--end-date", "2026-03-01"]):
+                with patch("sys.argv", args + invalid), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit):
+                    launcher.main()
+
+    def test_generated_before_and_after_holiday(self):
+        from attendance.services.scheduling import generate_schedules_for_shift, sync_holiday_schedules
+
+        day = WORK_DATE + timedelta(days=7)
+        self.night.recurring_schedule_enabled = True
+        self.night.recurrence_start_date = day
+        self.night.recurrence_end_date = day
+        self.night.save()
+        self.holiday.start_date = self.holiday.end_date = day
+        self.holiday.save()
+        with patch("attendance.services.scheduling.timezone.now", return_value=at(WORK_DATE, 9)):
+            self.assertEqual(generate_schedules_for_shift(self.night).skipped_holiday_count, 1)
+            self.holiday.is_active = False
+            self.holiday.save()
+            self.assertEqual(generate_schedules_for_shift(self.night).created_count, 1)
+            generated = self.assignment.schedules.get(work_date=day)
+            self.holiday.is_active = True
+            self.holiday.save()
+            self.assertEqual(sync_holiday_schedules(self.holiday).cancelled_count, 1)
+            generated.refresh_from_db()
+            self.assertEqual(generated.schedule_status_label, "Holiday")
+            self.holiday.is_active = False
+            self.holiday.save()
+            self.assertEqual(sync_holiday_schedules(self.holiday).restored_count, 1)
+            generated.refresh_from_db()
+            self.assertEqual(generated.schedule_status_label, "Published")
+
+    def test_recordless_reports_and_xlsx(self):
+        self.client.force_login(get_user_model().objects.create_superuser(username="holiday-admin"))
+        params = {"start_date": WORK_DATE, "end_date": WORK_DATE, "status": "holiday"}
+        for name in ("schedule-list", "history", "report-daily", "report-monthly", "report-employees", "report-offices"):
+            response = self.client.get(reverse("attendance:" + name), params)
+            self.assertContains(response, "Dili Office" if name == "report-offices" else self.employee.employee_id)
+        export = self.client.get(reverse("attendance:report-daily"), dict(params, export="xlsx"))
+        book = load_workbook(BytesIO(export.content))
+        self.assertEqual(list(book.active.values)[-1][11], "Holiday")
+        book.close()
+        self.assertFalse(AttendanceRecord.objects.exists())
+
+    def test_unrelated_cancellation_retains_provenance(self):
+        from attendance.models import EmployeeSchedule
+        from attendance.services.scheduling import sync_holiday_schedules
+
+        self.schedule.status = EmployeeSchedule.Status.CANCELLED
+        self.schedule.schedule_source = EmployeeSchedule.ScheduleSource.GENERATED
+        self.schedule.cancellation_reason = EmployeeSchedule.CancellationReason.APPROVED_LEAVE
+        self.schedule.cancelled_by_holiday = self.holiday
+        self.schedule.save()
+        self.assertEqual(self.schedule.schedule_status_label, "Cancelled")
+        self.holiday.is_active = False
+        self.holiday.save()
+        with patch("attendance.services.scheduling.timezone.now", return_value=at(WORK_DATE, 6)):
+            with patch("attendance.services.scheduling.individual_timing_reason") as timing:
+                sync_holiday_schedules(self.holiday)
+                timing.assert_not_called()
+        self.schedule.refresh_from_db()
+        self.assertEqual(self.schedule.cancellation_reason, EmployeeSchedule.CancellationReason.APPROVED_LEAVE)
+
+    def test_completed_evidence_and_holiday_filter(self):
+        record = AttendanceRecord.objects.create(
+            schedule=self.schedule, first_check_in_at=at(WORK_DATE, 9), last_check_out_at=at(WORK_DATE, 17),
+            status=AttendanceRecord.Status.PRESENT,
+        )
+        self.assertEqual(mark_incomplete_sessions(now=at(WORK_DATE, 20)), 0)
+        record.refresh_from_db()
+        self.assertEqual(record.last_check_out_at, at(WORK_DATE, 17))
+        self.assertEqual(record.status, AttendanceRecord.Status.PRESENT)
+        self.client.force_login(get_user_model().objects.create_superuser(username="holiday-reviewer"))
+        params = {"start_date": WORK_DATE, "end_date": WORK_DATE, "status": "holiday"}
+        response = self.client.get(reverse("attendance:report-daily"), params)
+        self.assertEqual(response.context["result_count"], 1)
+        self.assertIn("Holiday", response.context["rows"][0][11])
+        self.assertIn("Present", response.context["rows"][0][11])
+
+    def test_rolling_command_validates_retained_grace(self):
+        from django.core.management.base import CommandError
+
+        self.policy.closing_after_end_minutes = 5760
+        self.policy.save()
+        with self.assertRaises(CommandError):
+            call_command("mark_incomplete_attendance", rolling_days=3, dry_run=True, stdout=StringIO())
+        with patch("attendance.management.commands.mark_incomplete_attendance.mark_incomplete_sessions", return_value=0) as run:
+            call_command("mark_incomplete_attendance", rolling_days=7, missed_days=1, dry_run=True, stdout=StringIO())
+        bounds = run.call_args.kwargs
+        self.assertTrue(bounds["dry_run"])
+        self.assertEqual(bounds["end_date"] - bounds["start_date"], timedelta(days=6))

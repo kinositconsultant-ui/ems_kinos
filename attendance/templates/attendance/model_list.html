@@ -25,6 +25,16 @@
                 <div class="col-auto"><button class="btn btn-outline-primary" type="submit">Filter</button><a class="btn btn-outline-secondary" href="?">Reset</a></div>
             </form>
             <p class="small text-body-secondary">{{ page_obj.paginator.count }} result{{ page_obj.paginator.count|pluralize }}</p>
+            {% if holiday_page %}
+                <details class="mb-3" open>
+                    <summary>Holiday schedules without attendance records ({{ holiday_page.paginator.count }})</summary>
+                    <ul>{% for schedule in holiday_page %}
+                        <li>{{ schedule.work_date }} &middot; {{ schedule.employee_label }} &middot; {{ schedule.office }} &middot; Holiday</li>
+                    {% endfor %}</ul>
+                    {% if holiday_page.has_previous %}<a href="{% querystring holiday_page=holiday_page.previous_page_number %}">Previous holidays</a>{% endif %}
+                    {% if holiday_page.has_next %}<a href="{% querystring holiday_page=holiday_page.next_page_number %}">More holidays</a>{% endif %}
+                </details>
+            {% endif %}
             {% if table_rows %}
                 <div class="table-responsive"><table class="table table-hover align-middle">
                     <thead><tr>{% for label, field in columns %}<th scope="col">{{ label }}</th>{% endfor %}<th scope="col">Actions</th></tr></thead>

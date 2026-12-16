@@ -186,5 +186,11 @@ class HolidayAdmin(admin.ModelAdmin):
     list_filter = ("holiday_type", "office", "is_active")
     search_fields = ("name",)
 
+    def save_model(self, request, obj, form, change):
+        from .services.scheduling import sync_holiday_schedules
+
+        super().save_model(request, obj, form, change)
+        sync_holiday_schedules(obj, actor_user=request.user)
+
     def has_delete_permission(self, request, obj=None):
         return False

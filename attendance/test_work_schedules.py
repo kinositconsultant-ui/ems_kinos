@@ -289,7 +289,8 @@ class HolidayTests(ScheduleFixture, TestCase):
             "work_date": self.day.isoformat(), "status": "scheduled", "action": "save",
         }, follow=True)
         self.assertContains(response, "is a holiday")
-        self.assertEqual(EmployeeSchedule.objects.count(), 1)  # specially scheduled work on a holiday is kept
+        self.assertEqual(EmployeeSchedule.objects.count(), 1)
+        self.assertEqual(EmployeeSchedule.objects.get().schedule_status_label, "Holiday")
 
 
 class PolicyTests(ScheduleFixture, TestCase):
@@ -929,18 +930,13 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
         self.assertFalse(AttendanceRecord.objects.filter(schedule=self.schedule).exists())
 
     def test_holiday_schedule_is_not_absent(self):
-        # Jadwal SCHEDULED pada tanggal hari libur (tanpa cancelled_by_holiday)
-        # adalah jadwal kerja VALID: pegawai dijanjikan bekerja hari itu.
-        # Kebijakan baru: tidak di-skip secara buta karena libur — diproses
-        # seperti jadwal biasa, jadi Absent jika tidak ada check-in.
         Holiday.objects.create(
             office=self.office, name="Libur", start_date=self.work_date, end_date=self.work_date,
             is_active=True,
         )
-        flagged = self._run_reconciliation()
-        self.assertEqual(flagged, 1)
-        record = AttendanceRecord.objects.get(schedule=self.schedule)
-        self.assertEqual(record.status, AttendanceRecord.Status.ABSENT)
+        self.assertEqual(self._run_reconciliation(), 0)
+        self.assertFalse(AttendanceRecord.objects.filter(schedule=self.schedule).exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
 
     def test_on_leave_record_is_not_absent(self):
         record = AttendanceRecord.objects.create(schedule=self.schedule)
@@ -990,18 +986,14 @@ class ScheduleOutcomeTests(ScheduleFixture, TestCase):
         self.assertTrue(AttendanceRecord.objects.filter(schedule=self.schedule, status=AttendanceRecord.Status.ABSENT).exists())
         self.assertFalse(AttendanceRecord.objects.filter(schedule=outside).exists())
 
-    def test_holiday_schedule_is_valid_work_not_automatically_skipped(self):
-        # Jadwal SCHEDULED pada tanggal hari libur (tanpa cancelled_by_holiday)
-        # adalah jadwal kerja valid: pegawai dijanjikan bekerja, jadi jika tidak
-        # absen tetap menjadi Absent — tidak di-skip secara buta karena libur.
+    def test_holiday_without_cancellation_is_exempt(self):
         Holiday.objects.create(
             office=self.office, name="Libur Nasional", start_date=self.work_date,
             end_date=self.work_date, is_active=True,
         )
-        flagged = self._run_reconciliation()
-        self.assertEqual(flagged, 1)
-        record = AttendanceRecord.objects.get(schedule=self.schedule)
-        self.assertEqual(record.status, AttendanceRecord.Status.ABSENT)
+        self.assertEqual(self._run_reconciliation(), 0)
+        self.assertFalse(AttendanceRecord.objects.filter(schedule=self.schedule).exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
 
     def test_holiday_cancelled_schedule_is_excluded(self):
         # Jadwal yang sudah dibatalkan karena libur (status CANCELLED,

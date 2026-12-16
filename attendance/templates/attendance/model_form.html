@@ -15,7 +15,7 @@
             {% if holiday_notice %}<div class="alert alert-warning" role="alert"><i class="bi bi-exclamation-triangle me-1"></i>
                 <strong>Holiday warning.</strong> The selected date is a holiday:
                 {% for holiday in holiday_notice %}{{ holiday.name }} ({{ holiday.scope_label }}){% if not forloop.last %}, {% endif %}{% endfor %}.
-                You can still save: scheduling work on a holiday is allowed.</div>{% endif %}
+                You can save this schedule. Holiday attendance is not required.</div>{% endif %}
             {% if summary_rows %}<div class="card border-primary mb-4"><div class="card-header bg-primary-subtle fw-semibold">Summary &mdash; nothing is saved yet. Check it, then press Save.</div>
                 <dl class="row mb-0 p-3">{% for label, value in summary_rows %}<dt class="col-sm-4">{{ label }}</dt><dd class="col-sm-8 mb-1">{{ value }}</dd>{% endfor %}</dl></div>{% endif %}
             <div class="row g-3">{% for field in form %}<div class="col-12 col-md-6">

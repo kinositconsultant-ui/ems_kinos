@@ -76,7 +76,7 @@
                                         <div class="emp-metric-subtext">{{ today_record.work_duration_label }}{% if today_record.duration_difference_label %} &middot; {{ today_record.duration_difference_label }}{% endif %}</div>
                                     {% endif %}
                                 {% else %}
-                                    <span class="nd-status nd-status-other">Not Recorded</span>
+                                    <span class="nd-status nd-status-other">{% if holiday_today %}Holiday{% else %}Not Recorded{% endif %}</span>
                                 {% endif %}
                             </div>
                         </div>
@@ -94,7 +94,7 @@
                             <div class="emp-metric-value text-dark mt-1">
                                 {{ today_record.first_check_in_at|date:"H:i"|default:"—" }}
                             </div>
-                            <span class="emp-metric-subtext">{% if today_record.first_check_in_at %}Recorded{% else %}Pending{% endif %}</span>
+                            <span class="emp-metric-subtext">{% if today_record.first_check_in_at %}Recorded{% elif holiday_today %}Not required{% else %}Pending{% endif %}</span>
                         </div>
                         <div class="emp-metric-icon bg-success-subtle text-success">
                             <i class="bi bi-box-arrow-in-right"></i>
@@ -110,7 +110,7 @@
                             <div class="emp-metric-value text-dark mt-1">
                                 {{ today_record.last_check_out_at|date:"H:i"|default:"—" }}
                             </div>
-                            <span class="emp-metric-subtext">{% if today_record.last_check_out_at %}Recorded{% else %}Pending{% endif %}</span>
+                            <span class="emp-metric-subtext">{% if today_record.last_check_out_at %}Recorded{% elif holiday_today %}Not required{% else %}Pending{% endif %}</span>
                         </div>
                         <div class="emp-metric-icon bg-info-subtle text-info">
                             <i class="bi bi-box-arrow-right"></i>

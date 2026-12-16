@@ -313,6 +313,18 @@ class MobilePersistenceTests(KioskFixtureMixin, TestCase):
                 "liveness_result": "passed", "liveness_score": 0.99,
             })
 
+    def test_mobile_holiday_rejection_preserves_json_contract(self):
+        from attendance.models import AttendanceEvent, AttendanceRecord, Holiday
+
+        Holiday.objects.create(name="Closure", start_date=self.today, end_date=self.today)
+        response = self.capture_trip_event(self.now)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertFalse(response.json()["ok"])
+        self.assertEqual(response.json()["stage"], "holiday")
+        self.assertEqual(response.json()["message"], "Today is a holiday. You have no scheduled working attendance today.")
+        self.assertFalse(AttendanceRecord.objects.exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
+
     def test_processed_trip_accepts_mobile_sequence_and_retains_actual_work(self):
         trip, finalize = self.process_trip()
         self.assertContains(self.client.get(reverse("attendance:mobile-attendance")), "attendance")

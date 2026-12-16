@@ -18,7 +18,7 @@
     {% if holiday_notice %}<div class="alert alert-warning" role="alert"><i class="bi bi-exclamation-triangle me-1"></i>
         <strong>Holiday warning.</strong> The selected date is a holiday:
         {% for holiday in holiday_notice %}{{ holiday.name }} ({{ holiday.scope_label }}){% if not forloop.last %}, {% endif %}{% endfor %}.
-        You can still save: scheduling work on a holiday is allowed.</div>{% endif %}
+        You can save this schedule. Holiday attendance is not required.</div>{% endif %}
     <form method="post" novalidate>{% csrf_token %}
     <div class="row g-3">
         <div class="col-12 col-xl-7">
@@ -157,7 +157,7 @@
                         : 'Times are built from the shift for this date and frozen when you save. Nothing is saved yet.';
                     warnings.append(origin);
                     if (data.holidays && data.holidays.length) {
-                        holiday.textContent = 'Holiday warning: ' + data.holidays.map((h) => h.name + ' (' + h.scope + ')').join(', ') + '. You can still save; working on a holiday is allowed.';
+                        holiday.textContent = 'Holiday warning: ' + data.holidays.map((h) => h.name + ' (' + h.scope + ')').join(', ') + '. You can save this schedule. Holiday attendance is not required.';
                         holiday.classList.remove('d-none');
                     }
                     (data.warnings || []).forEach((w) => { const a = document.createElement('div'); a.className = 'alert alert-warning py-2 mt-2'; a.textContent = w; warnings.append(a); });

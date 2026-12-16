@@ -1,10 +1,26 @@
-from datetime import date
+from datetime import date, timedelta
 from time import monotonic
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.utils import timezone
 
 from attendance.services.workflow import mark_incomplete_sessions
+
+
+def rolling_window(now, zone, limit, missed, maximum_minutes):
+    """Cover the overnight end date plus midnight or elapsed-minute closing."""
+    try:
+        today = timezone.localdate(now, timezone=ZoneInfo(zone))
+        # One day for overnight work, one for midnight. Round grace up.
+        # Include an extra day for DST offset changes outside fixed-offset Dili.
+        grace_days = (maximum_minutes + 1439) // 1440
+        days = 2 + max(1, grace_days) + missed + int(zone != "Asia/Dili")
+        if missed < 0 or days > limit:
+            raise CommandError(f"Rolling window requires {days} dates and nonnegative missed days.")
+        return today - timedelta(days=days - 1), today
+    except (ValueError, OverflowError, ZoneInfoNotFoundError) as exc:
+        raise CommandError("Invalid rolling timezone or date range.") from exc
 
 
 class Command(BaseCommand):
@@ -16,6 +32,9 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser: CommandParser):
+        parser.add_argument("--rolling-days", type=int)
+        parser.add_argument("--missed-days", type=int, default=0)
+        parser.add_argument("--window-timezone", default="Asia/Dili")
         parser.add_argument(
             "--dry-run",
             action="store_true",
@@ -50,6 +69,28 @@ class Command(BaseCommand):
             raise CommandError("Start work date must be on or before end work date.")
 
         now = timezone.now()
+        if options["rolling_days"] is not None:
+            from django.db.models import Max
+            from attendance.models import AttendancePolicy
+            from organization.models import Office
+
+            if start_date or end_date:
+                raise CommandError("Rolling and explicit work dates cannot be combined.")
+            # Include retained policies linked to historical open sessions.
+            minutes = AttendancePolicy.objects.aggregate(maximum=Max("closing_after_end_minutes"))["maximum"] or 0
+            zones = set(Office.objects.order_by().values_list("timezone", flat=True).distinct())
+            zones.add(options["window_timezone"])
+            windows = [
+                rolling_window(now, zone or options["window_timezone"], options["rolling_days"],
+                               options["missed_days"], minutes)
+                for zone in zones
+            ]
+            start_date = min(start for start, _ in windows)
+            end_date = max(end for _, end in windows)
+            if (end_date - start_date).days + 1 > options["rolling_days"]:
+                raise CommandError("Combined office time zones exceed the approved rolling window.")
+        elif options["missed_days"]:
+            raise CommandError("Missed days require rolling mode.")
         started = monotonic()
         self.stdout.write(
             f"{now.isoformat()} attendance finalization started "

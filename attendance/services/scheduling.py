@@ -598,12 +598,12 @@ def generate_schedules_for_shift(
                 result.skipped_existing_count += 1
                 continue
 
-            # Check if there was a cancelled schedule that was cancelled by a holiday:
-            # If so, and holiday no longer applies, we can restore it!
-            cancelled_by_hol = existing_schedules.filter(
-                status=EmployeeSchedule.Status.CANCELLED,
-                cancelled_by_holiday__isnull=False,
-            ).first()
+            # A separate cancellation must never be displaced by holiday recovery.
+            cancelled = existing_schedules.filter(status=EmployeeSchedule.Status.CANCELLED)
+            if cancelled.exclude(EmployeeSchedule.holiday_cancellation()).exists():
+                result.skipped_existing_count += 1
+                continue
+            cancelled_by_hol = cancelled.filter(EmployeeSchedule.holiday_cancellation()).first()
             if cancelled_by_hol is not None:
                 if not restore_holiday_cancelled:
                     result.skipped_existing_count += 1
@@ -644,15 +644,6 @@ def generate_schedules_for_shift(
                            entity_type="EmployeeSchedule", object_id=cancelled_by_hol.pk,
                            after_data=schedule_audit_timing(cancelled_by_hol), reason="Restored by Shift General Schedule.")
                 result.restored_count += 1
-                continue
-
-            # If there is a manually cancelled schedule (cancelled_by_holiday is null), do not overwrite it!
-            manually_cancelled = existing_schedules.filter(
-                status=EmployeeSchedule.Status.CANCELLED,
-                cancelled_by_holiday__isnull=True,
-            ).first()
-            if manually_cancelled is not None:
-                result.skipped_existing_count += 1
                 continue
 
             # Check for overlap with other schedules of the employee
@@ -761,6 +752,20 @@ def sync_shift_general_schedule_changes(shift, actor_user=None, *, effective_dat
     return result
 
 
+def holiday_exists(prefix=""):
+    """Correlate an active calendar entry without multiplying rows on overlaps."""
+    return Exists(holidays_on(OuterRef(prefix + "shift__office_id"), OuterRef(prefix + "work_date")))
+
+
+def holiday_today(assignment):
+    if assignment is None:
+        return False
+    office = assignment.position.office
+    day = timezone.localdate(timezone=office_timezone(office))
+    return holidays_on(office, day).exists()
+
+
+@schedule_atomic()
 def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> GenerationResult:
     """Synchronize future schedules affected by Holiday additions, changes, or removals.
 
@@ -783,8 +788,9 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
     from employees.models import Employee
     from employees.services.contract_scheduling import sync_contract_holiday_schedules
 
+    lock_sqlite_schedule_writer()
     holidays_qs = Holiday.objects.filter(is_active=True, end_date__gte=today)
-    if holiday is not None and holiday.pk and holiday.is_active:
+    if holiday is not None and holiday.pk:
         holidays_qs = holidays_qs.filter(pk=holiday.pk)
     elif office is not None:
         holidays_qs = holidays_qs.filter(Q(office__isnull=True) | Q(office=office))
@@ -800,11 +806,13 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
             work_date__lte=hol.end_date,
             scheduled_start_at__gt=now,
             schedule_source=EmployeeSchedule.ScheduleSource.GENERATED,
-            status__in=EmployeeSchedule.LIVE_STATUSES,
+            status=EmployeeSchedule.Status.SCHEDULED,
             attendance_record__isnull=True,
         ).exclude(Exists(FaceVerificationLog.objects.filter(schedule_id=OuterRef("pk"))))
-        for sched in target_schedules:
+        for sched in lock_base_rows(target_schedules.order_by("pk")):
             if sched.scheduled_start_at <= timezone.now():
+                continue
+            if individual_timing_reason(sched, sched.shift):
                 continue
             sched.status = EmployeeSchedule.Status.CANCELLED
             sched.cancelled_by_holiday = hol
@@ -814,17 +822,19 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
             result.cancelled_count += 1
 
     holiday_cancelled_qs = EmployeeSchedule.objects.filter(
+        EmployeeSchedule.holiday_cancellation(),
         work_date__gte=today,
         scheduled_start_at__gt=now,
         attendance_record__isnull=True,
         schedule_source=EmployeeSchedule.ScheduleSource.GENERATED,
-        status=EmployeeSchedule.Status.CANCELLED,
-        cancelled_by_holiday__isnull=False,
     ).exclude(Exists(FaceVerificationLog.objects.filter(schedule_id=OuterRef("pk"))))
-    if office is not None:
+    if holiday is not None and holiday.pk:
+        holiday_cancelled_qs = holiday_cancelled_qs.filter(cancelled_by_holiday=holiday)
+    elif office is not None:
         holiday_cancelled_qs = holiday_cancelled_qs.filter(shift__office=office)
 
-    for sched in holiday_cancelled_qs.select_related("shift", "cancelled_by_holiday", "employee_assignment__employee"):
+    candidates = holiday_cancelled_qs.select_related("shift", "cancelled_by_holiday", "employee_assignment__employee")
+    for sched in lock_base_rows(candidates.order_by("pk")):
         active_hols = holidays_on(sched.shift.office, sched.work_date)
         if active_hols.exists():
             current_hol = active_hols.first()
@@ -845,7 +855,11 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
             and sched.work_date.weekday() in shift.working_days_list
         ):
             assignment = sched.employee_assignment
-            if assignment.employee.employment_status == "active":
+            if (
+                assignment.employee.employment_status == "active"
+                and assignment.is_effective_active_on(sched.work_date)
+                and assignment.position.office_id == shift.office_id
+            ):
                 if shift.target_assignment_mode == "specific" and not shift.target_assignments.filter(pk=assignment.pk).exists():
                     continue
 
@@ -879,13 +893,13 @@ def sync_holiday_schedules(holiday=None, office=None, actor_user=None) -> Genera
         work_date__gte=today,
     )
     if holiday is not None and holiday.pk:
+        covered = Q(work_date__range=(holiday.start_date, holiday.end_date))
         if holiday.office_id is not None:
-            contract_schedules = contract_schedules.filter(
-                Q(shift__office_id=holiday.office_id) | Q(cancelled_by_holiday=holiday)
-            )
+            covered &= Q(shift__office_id=holiday.office_id)
+        contract_schedules = contract_schedules.filter(covered | Q(cancelled_by_holiday=holiday))
     elif office is not None:
         contract_schedules = contract_schedules.filter(shift__office=office)
-    employee_ids = contract_schedules.values_list(
+    employee_ids = contract_schedules.order_by("employee_assignment__employee_id").values_list(
         "employee_assignment__employee_id", flat=True
     ).distinct()
     for employee_id in employee_ids:

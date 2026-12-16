@@ -176,7 +176,8 @@ def _trip_preview(request_record, preview, position):
         if schedule.shift.office_id != position.office_id:
             action, reason = "blocked", "Schedule is outside the request branch."
         elif (
-            schedule.status == EmployeeSchedule.Status.CANCELLED and schedule.cancelled_by_holiday_id
+            schedule.status in EmployeeSchedule.LIVE_STATUSES and schedule.is_holiday
+            or schedule.status == EmployeeSchedule.Status.CANCELLED and schedule.cancelled_by_holiday_id
             or record and record.status in (AttendanceRecord.Status.HOLIDAY, AttendanceRecord.Status.REST_DAY)
         ):
             action, reason = "noop", "Non-working schedule."
@@ -318,6 +319,8 @@ def build_schedule_processing_preview(request_record, *, actor_user=None, record
         note = (sch.notes or "").strip()
         if sch.shift.office_id != position.office_id:
             action, reason = "blocked", "Schedule is outside the request branch."
+        elif sch.status in EmployeeSchedule.LIVE_STATUSES and sch.is_holiday:
+            action, reason = "noop", "Non-working day: holiday."
         elif sch.status == EmployeeSchedule.Status.CANCELLED and sch.cancelled_by_holiday_id:
             action, reason = "noop", "Non-working day: schedule cancelled for a holiday."
         elif record and record.status in (AttendanceRecord.Status.HOLIDAY, AttendanceRecord.Status.REST_DAY):

@@ -490,11 +490,33 @@ class EmployeeSchedule(models.Model):
     def employee_label(self):
         return f"{self.employee.employee_id} \u2014 {self.employee.full_name}"
 
+    @classmethod
+    def holiday_cancellation(cls):
+        # A retained FK identifies pre-provenance cancellations. An explicit
+        # unrelated reason always wins, even if a stale FK remains.
+        return Q(
+            status=cls.Status.CANCELLED, cancelled_by_holiday__isnull=False,
+            cancellation_reason__in=("", cls.CancellationReason.HOLIDAY),
+        )
+
+    @property
+    def is_holiday(self):
+        from .services.scheduling import holidays_on
+
+        return holidays_on(self.shift.office, self.work_date).exists()
+
     @property
     def schedule_status_label(self):
         from employee_requests.models import EmployeeRequest
 
         record = getattr(self, "attendance_record", None)
+        holiday = self.calendar_holiday if hasattr(self, "calendar_holiday") else self.is_holiday
+        cancelled_for_holiday = (
+            self.status == self.Status.CANCELLED and self.cancelled_by_holiday_id
+            and self.cancellation_reason in ("", self.CancellationReason.HOLIDAY)
+        )
+        if holiday and (self.status in self.LIVE_STATUSES or cancelled_for_holiday):
+            return "Holiday (Business Trip)" if record and record.business_trip_request_id else "Holiday"
         if record and record.business_trip_request_id:
             return f"Business Trip ({self.get_status_display()})"
         if self.status == self.Status.CANCELLED and not self.cancelled_by_holiday_id:
@@ -1087,6 +1109,9 @@ class AttendanceRecord(models.Model):
     @property
     def completeness_label(self):
         labels = []
+        holiday = self.calendar_holiday if hasattr(self, "calendar_holiday") else self.schedule.is_holiday
+        if self.status != self.Status.HOLIDAY and holiday:
+            labels.append("Holiday")
         if self.business_trip_request_id or self.leave_request_id or not self.is_present:
             labels.append(self.attendance_status_label)
         if self.is_present and self.status != self.Status.ON_LEAVE:

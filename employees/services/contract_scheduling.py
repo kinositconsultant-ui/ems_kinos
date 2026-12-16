@@ -307,17 +307,21 @@ def generate_contract_schedules(
 
     result.eligible = True
     holiday_cancelled_qs = EmployeeSchedule.objects.filter(
+        EmployeeSchedule.holiday_cancellation(),
         employee_assignment__employee=employee,
         schedule_source=EmployeeSchedule.ScheduleSource.CONTRACT,
-        status=EmployeeSchedule.Status.CANCELLED,
-        cancelled_by_holiday__isnull=False,
         work_date__gte=start,
         work_date__lte=end,
     )
 
     # Restore only when an explicit holiday synchronization calls this path.
     if restore_holiday_cancelled:
-        for schedule in holiday_cancelled_qs:
+        for schedule in holiday_cancelled_qs.filter(
+            employee_assignment=assignment, shift=shift, attendance_record__isnull=True,
+        ):
+            if (schedule.timing_override or schedule.face_verification_logs.exists()
+                    or schedule.work_date.weekday() not in shift.working_days_list):
+                continue
             active_hols = holidays_on(schedule.shift.office, schedule.work_date)
             if not active_hols:
                 snapshot = build_schedule_snapshot(schedule.shift, schedule.work_date)
@@ -574,12 +578,13 @@ def _holiday_scope(holiday):
     return Q(shift__office_id=holiday.office_id)
 
 
+@transaction.atomic
 def sync_contract_holiday_schedules(
     employee, *, today=None, holiday=None, office=None
 ) -> ContractScheduleResult:
     """Reconcile contract schedules for a holiday without touching other lifecycle cancellations."""
     from attendance.models import EmployeeSchedule
-    from attendance.services.scheduling import build_schedule_snapshot, holidays_on, overlapping_schedules
+    from attendance.services.scheduling import build_schedule_snapshot, holidays_on, lock_base_rows, overlapping_schedules
 
     today = today or timezone.localdate()
     result = _empty_result(employee)
@@ -600,11 +605,20 @@ def sync_contract_holiday_schedules(
         work_date__gte=today,
     ).select_related("shift", "employee_assignment", "attendance_record")
     if holiday is not None and holiday.pk:
-        contract_qs = contract_qs.filter(_holiday_scope(holiday))
+        contract_qs = contract_qs.filter(
+            _holiday_scope(holiday), work_date__range=(holiday.start_date, holiday.end_date),
+        )
     elif office is not None:
         contract_qs = contract_qs.filter(shift__office=office)
 
-    for schedule in contract_qs.filter(status__in=EmployeeSchedule.LIVE_STATUSES):
+    # Drafts and worked rows keep their underlying state. Effective eligibility
+    # still follows the calendar for every source.
+    published = contract_qs.filter(status=EmployeeSchedule.Status.SCHEDULED, attendance_record__isnull=True)
+    for schedule in lock_base_rows(published.order_by("pk")):
+        if schedule.work_date == today and schedule.scheduled_start_at <= timezone.now():
+            continue
+        if schedule.timing_override or schedule.face_verification_logs.exists():
+            continue
         active_hols = holidays_on(schedule.shift.office, schedule.work_date)
         if active_hols.exists():
             if holiday is not None and holiday.pk and not active_hols.filter(pk=holiday.pk).exists():
@@ -620,21 +634,18 @@ def sync_contract_holiday_schedules(
             result.cancelled_count += 1
 
     holiday_cancelled_qs = EmployeeSchedule.objects.filter(
+        EmployeeSchedule.holiday_cancellation(),
         employee_assignment__employee=employee,
         schedule_source=EmployeeSchedule.ScheduleSource.CONTRACT,
         work_date__gte=today,
-        status=EmployeeSchedule.Status.CANCELLED,
-        cancelled_by_holiday__isnull=False,
         attendance_record__isnull=True,
     ).select_related("shift", "employee_assignment", "cancelled_by_holiday")
     if holiday is not None and holiday.pk:
-        holiday_cancelled_qs = holiday_cancelled_qs.filter(
-            _holiday_scope(holiday) | Q(cancelled_by_holiday=holiday)
-        )
+        holiday_cancelled_qs = holiday_cancelled_qs.filter(cancelled_by_holiday=holiday)
     elif office is not None:
         holiday_cancelled_qs = holiday_cancelled_qs.filter(shift__office=office)
 
-    for schedule in holiday_cancelled_qs:
+    for schedule in lock_base_rows(holiday_cancelled_qs.order_by("pk")):
         active_hols = holidays_on(schedule.shift.office, schedule.work_date)
         if active_hols.exists():
             active_holiday = active_hols.first()
@@ -647,9 +658,19 @@ def sync_contract_holiday_schedules(
                 schedule.save(update_fields=["cancelled_by_holiday", "notes", "updated_at"])
             continue
 
+        if schedule.employee_assignment_id != employee._auto_schedule_assignment.pk:
+            continue
+        if schedule.work_date == today and schedule.scheduled_start_at <= timezone.now():
+            continue
         assignment = schedule.employee_assignment
         if (
-            assignment is None
+            not employee.automatic_schedule_enabled
+            or employee.automatic_schedule_shift_id != schedule.shift_id
+            or not employee.contract_start_date or schedule.work_date < employee.contract_start_date
+            or not employee.contract_end_date or schedule.work_date > employee.contract_end_date
+            or schedule.work_date.weekday() not in schedule.shift.working_days_list
+            or schedule.timing_override or schedule.face_verification_logs.exists()
+            or assignment is None
             or assignment.employee.employment_status != "active"
             or not assignment.is_effective_active_on(schedule.work_date)
             or schedule.shift is None

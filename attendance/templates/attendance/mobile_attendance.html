@@ -7,6 +7,7 @@
 {% endblock %}
 
 {% block content %}
+    {% if holiday_message %}<div class="alert alert-info">{{ holiday_message }}</div>{% endif %}
     <section class="card border-0 shadow-sm">
         <div class="card-header bg-transparent border-0 pt-4 px-4">
             <h1 class="h4 fw-semibold mb-1">{{ page_title }}</h1>

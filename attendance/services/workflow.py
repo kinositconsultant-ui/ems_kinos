@@ -42,6 +42,10 @@ AUTOMATIC_ABSENCE_NOTE = "Marked absent at attendance closing: no check-in recor
 def attendance_indicator_filter(status):
     from attendance.models import AttendanceRecord
 
+    if status == AttendanceRecord.Status.HOLIDAY:
+        from attendance.services.scheduling import holiday_exists
+
+        return Q(status=status) | Q(holiday_exists("schedule__"))
     if status == AttendanceRecord.Status.LATE:
         return Q(late_minutes__gt=0) | Q(status=status)
     if status == AttendanceRecord.Status.PRESENT:
@@ -51,6 +55,24 @@ def attendance_indicator_filter(status):
     if status == AttendanceRecord.EARLY_DEPARTURE:
         return Q(first_check_in_at__isnull=False, last_check_out_at__lt=F("schedule__scheduled_end_at"))
     return Q(status=status)
+
+
+HOLIDAY_MESSAGE = "Today is a holiday. You have no scheduled working attendance today."
+
+
+def lock_holiday_calendar():
+    """Serialize even inserts into an empty calendar inside the writer transaction.
+
+    SQLite already holds the writer lock. PostgreSQL SHARE lets attendance
+    transactions run together but excludes calendar DML until commit.
+    """
+    from django.db import connection
+    from attendance.models import Holiday
+
+    if connection.vendor == "postgresql":
+        table = connection.ops.quote_name(Holiday._meta.db_table)
+        with connection.cursor() as cursor:
+            cursor.execute(f"LOCK TABLE {table} IN SHARE MODE")
 
 
 class EventRejected(Exception):
@@ -194,6 +216,8 @@ def schedule_candidates(employee, device, now):
         opens = schedule.scheduled_start_at - timedelta(minutes=schedule.effective_early_checkin_minutes)
         if now < opens:
             continue
+        if schedule.is_holiday:
+            continue
         record = records.get(schedule.pk)
         try:
             policy = attendance_policy_for_schedule(schedule, record)
@@ -218,6 +242,8 @@ def decide_next_event(schedule, record, now, policy, *, requested_action=None):
     """Return the event type the kiosk should store now, or raise ``EventRejected``."""
     from attendance.models import AttendanceRecord
 
+    if schedule.is_holiday:
+        raise EventRejected("holiday", HOLIDAY_MESSAGE)
     closes = attendance_closing_at(schedule.scheduled_end_at, schedule.shift.office, policy)
     if closes is None:
         raise EventRejected("policy", "No configured attendance closing policy applies to this shift and work date.")
@@ -427,9 +453,12 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
     """Reconcile ended published schedules within optional inclusive work-date bounds."""
     from django.db import connection, transaction
     from attendance.models import AttendanceRecord, EmployeeSchedule
+    from attendance.services.scheduling import holiday_exists, lock_base_rows
 
     now = now or timezone.now()
+
     schedules = EmployeeSchedule.objects.filter(
+        ~holiday_exists(),
         status=EmployeeSchedule.Status.SCHEDULED,
         scheduled_end_at__lte=now,
     ).order_by("pk")
@@ -444,7 +473,8 @@ def mark_incomplete_sessions(now=None, dry_run=False, start_date=None, end_date=
             if connection.vendor == "sqlite":
                 # Acquire SQLite's writer lock before reading the attendance snapshot.
                 EmployeeSchedule.objects.filter(pk__isnull=True).update(status=F("status"))
-            schedules = schedules.select_for_update()
+            lock_holiday_calendar()
+            schedules = lock_base_rows(schedules)
         for schedule in schedules.iterator():
             records = AttendanceRecord.objects.filter(schedule=schedule)
             if not dry_run:

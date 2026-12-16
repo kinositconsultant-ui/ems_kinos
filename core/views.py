@@ -62,6 +62,8 @@ def mobile_home(request):
     today = timezone.localdate()
     assignment, assignment_ambiguous = _resolve_valid_primary_assignment(employee, today)
 
+    from attendance.services.scheduling import holiday_today
+
     today_record = None
     month_attendance = {}
     try:
@@ -111,6 +113,7 @@ def mobile_home(request):
         "assignment": assignment,
         "assignment_ambiguous": assignment_ambiguous,
         "today_record": today_record,
+        "holiday_today": holiday_today(assignment),
         **month_attendance,
         "attendance_supported": attendance_supported,
         "pending_requests_count": pending_requests_count,
@@ -240,6 +243,8 @@ def _employee_dashboard(request):
 
     assignment, assignment_ambiguous = _resolve_valid_primary_assignment(employee, today)
 
+    from attendance.services.scheduling import holiday_today
+
     today_record = None
     month_attendance = {}
     attendance_supported = True
@@ -287,6 +292,7 @@ def _employee_dashboard(request):
         "assignment": assignment,
         "assignment_ambiguous": assignment_ambiguous,
         "today_record": today_record,
+        "holiday_today": holiday_today(assignment),
         **month_attendance,
         "attendance_supported": attendance_supported,
         "pending_requests_count": pending_requests_count,

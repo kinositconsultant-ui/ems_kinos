@@ -202,6 +202,38 @@ class ConcurrentKioskCaptureTests(KioskFixtureMixin, TransactionTestCase):
     def test_simultaneous_verified_scans_store_one_check_in(self):
         self.assert_concurrent_event([], "check_in")
 
+    def test_holiday_after_preflight_prevents_check_in(self):
+        from .models import Holiday
+
+        gate = Barrier(2)
+
+        def decide(*args, **kwargs):
+            event = decide_next_event(*args, **kwargs)
+            if not connection.in_atomic_block:
+                gate.wait(timeout=15)
+                gate.wait(timeout=15)
+            return event
+
+        def insert_holiday():
+            try:
+                gate.wait(timeout=15)
+                Holiday.objects.create(name="Closure", start_date=self.today, end_date=self.today)
+                gate.wait(timeout=15)
+            finally:
+                connections.close_all()
+
+        with (
+            patch("attendance.views.decide_next_event", side_effect=decide),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            task = pool.submit(insert_holiday)
+            response = self._post_capture(now=self.now)
+            task.result(timeout=15)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(response.json()["stage"], "holiday")
+        self.assertFalse(AttendanceRecord.objects.exists())
+        self.assertFalse(AttendanceEvent.objects.exists())
+
     def test_finalization_after_preflight_prevents_check_in(self):
         from .services.workflow import mark_incomplete_sessions
 

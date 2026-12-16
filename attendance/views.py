@@ -29,7 +29,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.signing import BadSignature, Signer
 from django.core.paginator import Paginator
 from django.db import DatabaseError, IntegrityError, connection, transaction
-from django.db.models import Count, Exists, OuterRef, Prefetch, Q, Sum
+from django.db.models import Case, Count, Exists, F, OuterRef, Prefetch, Q, Sum, Value, When
 from django.db.models.deletion import ProtectedError
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -100,6 +100,8 @@ from .services.scheduling import (
     format_local,
     format_attendance_duration,
     format_minutes,
+    holiday_exists,
+    holiday_today,
     holidays_on,
     overlapping_schedules,
     office_timezone,
@@ -137,6 +139,8 @@ from .services.workflow import (
     attendance_policy_for_schedule,
     decide_next_event,
     attendance_facts,
+    HOLIDAY_MESSAGE,
+    lock_holiday_calendar,
     attendance_indicator_filter,
     attendance_closing_at,
     next_event_type,
@@ -639,12 +643,15 @@ class HolidayDeactivateView(AttendanceDeactivateView):
     permission_required = "attendance.change_holiday"
     back_route = "attendance:holiday-list"
 
+    @schedule_atomic()
     def post(self, request, *args, **kwargs):
-        response = super().post(request, *args, **kwargs)
-        res = sync_holiday_schedules(actor_user=request.user)
+        return super().post(request, *args, **kwargs)
+
+    def save_deactivation(self, item, update_fields):
+        super().save_deactivation(item, update_fields)
+        res = sync_holiday_schedules(item, actor_user=self.request.user)
         if res.restored_count > 0:
-            messages.info(request, f"{res.restored_count} future schedule(s) restored after holiday deactivation.")
-        return response
+            messages.info(self.request, f"{res.restored_count} future schedule(s) restored after holiday deactivation.")
 
 
 
@@ -723,7 +730,7 @@ class ModelFormContextMixin:
             messages.warning(
                 self.request,
                 f"Note: {form.instance.work_date} is a holiday ({holiday.name}, {holiday.scope_label}). "
-                "The schedule was saved because working on holidays is allowed.",
+                "The schedule was saved. Holiday attendance is not required.",
             )
         response = super().form_valid(form)
         self.after_form_save(form)
@@ -1046,7 +1053,7 @@ class ScheduleListView(ModelListView):
         ]),
         ("shift_id", "shift_id", "Shift", lambda: Shift.objects.order_by("name").values_list("id", "name")),
         ("schedule_source", "schedule_source", "Source", EmployeeSchedule.ScheduleSource.choices),
-        ("status", "status", "Status", EmployeeSchedule.Status.choices),
+        ("status", "effective_status", "Status", (*EmployeeSchedule.Status.choices, ("holiday", "Holiday"))),
         ("duty", "is_business_trip", "Duty", (("True", "Business Trip"),)),
     )
     date_filter_fields = {"start_date": "work_date", "end_date": "work_date"}
@@ -1055,7 +1062,17 @@ class ScheduleListView(ModelListView):
         return scope_schedules(self.request.user, EmployeeSchedule.objects.select_related(
             "employee_assignment__employee", "employee_assignment__position__office",
             "employee_assignment__position__department", "shift__office", "attendance_record__leave_request",
-        ).annotate(is_business_trip=Q(attendance_record__business_trip_request__isnull=False)))
+        ).annotate(
+            is_business_trip=Q(attendance_record__business_trip_request__isnull=False),
+            calendar_holiday=holiday_exists(),
+            effective_status=Case(
+                When(
+                    Q(status__in=EmployeeSchedule.LIVE_STATUSES) | EmployeeSchedule.holiday_cancellation(),
+                    calendar_holiday=True, then=Value("holiday"),
+                ),
+                default=F("status"),
+            ),
+        ))
 
     def get_row_actions(self, item):
         if (
@@ -1825,18 +1842,20 @@ class HolidayDetailView(ModelDetailView):
         return context
 
 
-class HolidayCreateView(ModelCreateView):
-    form_receives_user = True
-    model = Holiday
-    form_class = HolidayForm
-    permission_required = "attendance.add_holiday"
-    page_title = "Add Holiday"
-    back_route = "attendance:holiday-list"
-    list_route = "attendance:holiday-list"
-
+class HolidaySaveMixin:
+    @schedule_atomic()
     def form_valid(self, form):
         response = super().form_valid(form)
         res = sync_holiday_schedules(self.object, actor_user=self.request.user)
+        if self.object.is_active:
+            evidence = AttendanceRecord.objects.filter(
+                schedule__work_date__range=(self.object.start_date, self.object.end_date),
+            )
+            if self.object.office_id:
+                evidence = evidence.filter(schedule__shift__office_id=self.object.office_id)
+            if (self.request.user.has_perm("attendance.view_attendancerecord")
+                    and _scope_attendance_record_queryset(self.request.user, evidence).exists()):
+                messages.warning(self.request, "Existing attendance overlaps this holiday. Records were preserved for review.")
         if res.cancelled_count > 0 or res.restored_count > 0:
             messages.info(
                 self.request,
@@ -1846,7 +1865,17 @@ class HolidayCreateView(ModelCreateView):
         return response
 
 
-class HolidayUpdateView(ModelUpdateView):
+class HolidayCreateView(HolidaySaveMixin, ModelCreateView):
+    form_receives_user = True
+    model = Holiday
+    form_class = HolidayForm
+    permission_required = "attendance.add_holiday"
+    page_title = "Add Holiday"
+    back_route = "attendance:holiday-list"
+    list_route = "attendance:holiday-list"
+
+
+class HolidayUpdateView(HolidaySaveMixin, ModelUpdateView):
     form_receives_user = True
     model = Holiday
     form_class = HolidayForm
@@ -1866,18 +1895,6 @@ class HolidayUpdateView(ModelUpdateView):
             # Branch HR may only edit office-specific holidays in their branch.
             return qs.filter(office=office)
         return qs
-
-    def form_valid(self, form):
-        response = super().form_valid(form)
-        res = sync_holiday_schedules(self.object, actor_user=self.request.user)
-        if res.cancelled_count > 0 or res.restored_count > 0:
-            messages.info(
-                self.request,
-                f"Schedules synchronized for holiday '{self.object.name}': "
-                f"{res.cancelled_count} future schedule(s) cancelled, {res.restored_count} restored.",
-            )
-        return response
-
 
 
 class AttendancePolicyListView(ModelListView):
@@ -3028,7 +3045,7 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
                     failure_reason=failure_reason,
                 )
                 return self._json_error(
-                    "Today is a holiday. Routine attendance is not required.",
+                    HOLIDAY_MESSAGE,
                     409,
                     stage="holiday",
                     holiday=holiday.name,
@@ -3189,11 +3206,14 @@ class FaceAttendanceVerifyView(KioskAccessMixin, View):
         try:
             with schedule_atomic():
                 lock_sqlite_schedule_writer()
+                lock_holiday_calendar()
                 employee_lock = {"no_key": True} if connection.vendor == "postgresql" else {}
                 Employee.objects.select_for_update(**employee_lock).get(pk=employee.pk)
                 locked_schedule = EmployeeSchedule.objects.select_for_update().get(pk=schedule.pk)
                 record = AttendanceRecord.objects.select_for_update().filter(schedule=locked_schedule).first()
                 try:
+                    if locked_schedule.is_holiday:
+                        raise EventRejected("holiday", HOLIDAY_MESSAGE)
                     # Authoritative decision under the lock: a concurrent request may have
                     # stored an event after the pre-flight check above.
                     if not EmployeeSchedule.objects.filter(
@@ -3617,7 +3637,9 @@ class AttendanceRecordListView(ModelListView):
             "schedule__employee_assignment__position__department",
             "schedule__shift__office",
         )
-        return _scope_attendance_record_queryset(self.request.user, queryset)
+        return _scope_attendance_record_queryset(self.request.user, queryset).annotate(
+            calendar_holiday=holiday_exists("schedule__"),
+        )
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -3639,6 +3661,29 @@ class AttendanceRecordListView(ModelListView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
+        from core.permissions import parse_record_id
+
+        params = self.request.GET
+        filters = {key: params.get(key) for key in ("status", "incomplete")}
+        for field in ("employee", "office", "department"):
+            if params.get(field + "_id"):
+                filters[field] = parse_record_id(params[field + "_id"]) or -1
+        for field in ("start_date", "end_date"):
+            if params.get(field):
+                try:
+                    filters[field] = parse_date(params[field])
+                except ValueError:
+                    pass
+        if isinstance(self, TodayAttendanceListView) and "start_date" not in params and "end_date" not in params:
+            filters.update(start_date=timezone.localdate(), end_date=timezone.localdate())
+        holidays = _holiday_schedules(self.request.user, filters)
+        if query := params.get("q", "").strip():
+            holidays = holidays.filter(
+                Q(employee_assignment__employee__employee_id__icontains=query)
+                | Q(employee_assignment__employee__full_name__icontains=query)
+                | Q(shift__office__office_name__icontains=query)
+            )
+        context["holiday_page"] = Paginator(holidays, 25).get_page(params.get("holiday_page"))
         context["filter_controls"].insert(0, {
             "name": "status",
             "label": "Status",
@@ -3759,6 +3804,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             "schedule__shift__office__office_name",
             "schedule__employee_assignment__employee__employee_id",
         )
+        records = records.annotate(calendar_holiday=holiday_exists("schedule__"))
         filters = form.cleaned_data
         if filters.get("start_date"):
             records = records.filter(schedule__work_date__gte=filters["start_date"])
@@ -3810,6 +3856,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
         )
 
     def get_aggregate_rows(self, records):
+        holiday = attendance_indicator_filter(AttendanceRecord.Status.HOLIDAY)
         worked = ~Q(status=AttendanceRecord.Status.ON_LEAVE)
         present = worked & Q(first_check_in_at__isnull=False)
         if self.report_type == "offices":
@@ -3817,6 +3864,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                 "schedule__shift__office__office_code",
                 "schedule__shift__office__office_name",
             ).annotate(
+                holiday_count=Count("pk", filter=holiday),
                 record_count=Count("pk"),
                 present_count=Count("pk", filter=present),
                 late_count=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.Status.LATE)),
@@ -3828,7 +3876,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                 trip_count=Count("pk", filter=Q(business_trip_request__isnull=False)),
             ).order_by("schedule__shift__office__office_name")
             return (
-                ("Office code", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Total Work Hours", "Business Trip", "Early Departure"),
+                ("Office code", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Total Work Hours", "Business Trip", "Early Departure", "Holiday records"),
                 [
                     (
                         item["schedule__shift__office__office_code"],
@@ -3842,6 +3890,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                         item["total_work_minutes"],
                         item["trip_count"],
                         item["early_count"],
+                        item["holiday_count"],
                     )
                     for item in aggregates
                 ],
@@ -3851,6 +3900,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             "schedule__employee_assignment__employee__full_name",
             "schedule__shift__office__office_name",
         ).annotate(
+            holiday_count=Count("pk", filter=holiday),
             record_count=Count("pk"),
             present_count=Count("pk", filter=present),
             late_count=Count("pk", filter=attendance_indicator_filter(AttendanceRecord.Status.LATE)),
@@ -3864,7 +3914,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             "schedule__employee_assignment__employee__employee_id"
         )
         return (
-            ("Employee code", "Employee", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Total Work Hours", "Business Trip", "Early Departure"),
+            ("Employee code", "Employee", "Office", "Records", "Present", "Late", "Absent", "On leave", "Incomplete", "Total Work Hours", "Business Trip", "Early Departure", "Holiday records"),
             [
                 (
                     item["schedule__employee_assignment__employee__employee_id"],
@@ -3879,6 +3929,7 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                     item["total_work_minutes"],
                     item["trip_count"],
                     item["early_count"],
+                    item["holiday_count"],
                 )
                 for item in aggregates
             ],
@@ -4038,8 +4089,26 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
             )
             return self.render_to_response(context, status=400)
         records = self.get_records(form)
+        holidays = _holiday_schedules(request.user, form.cleaned_data)
         if self.report_type in ("offices", "employees"):
             headers, rows = self.get_aggregate_rows(records)
+            # Keep Records and attendance totals evidence-only.
+            fields = ("shift__office__office_code", "shift__office__office_name")
+            if self.report_type == "employees":
+                fields = ("employee_assignment__employee__employee_id",
+                          "employee_assignment__employee__full_name", "shift__office__office_name")
+            counts = {
+                tuple(item[key] for key in fields): item["total"]
+                for item in holidays.order_by().values(*fields).annotate(total=Count("pk"))
+            }
+            if counts or any(row[-1] for row in rows) or form.cleaned_data.get("status") == "holiday":
+                headers = (*headers, "Holiday schedules without records")
+                rows = [(*row, counts.pop(row[:len(fields)], 0)) for row in rows]
+                rows.extend((*key, 0, 0, 0, 0, 0, 0, None, 0, 0, 0, total) for key, total in counts.items())
+            else:
+                # Keep the established export schema when there are no holiday results.
+                headers = headers[:-1]
+                rows = [row[:-1] for row in rows]
         else:
             headers = (
                 "Work date", "Employee code", "Employee", "Office code", "Office",
@@ -4053,6 +4122,15 @@ class AttendanceReportView(AttendanceAccessMixin, TemplateView):
                 to_attr="report_punches",
             ))
             rows = [self.detail_row(record) for record in records]
+            for schedule in holidays:
+                employee = schedule.employee
+                office = schedule.shift.office
+                rows.append((
+                    schedule.work_date, employee.employee_id, employee.full_name, office.office_code,
+                    office.office_name, None, None, None, None, None, None, "Holiday", None,
+                    "Not required", "", "", None, "",
+                ))
+            rows.sort(key=lambda row: (row[0], row[4], row[1]))
         export = request.GET.get("export")
         if export == "csv":
             return self.csv_response(headers, rows, form)
@@ -4213,20 +4291,40 @@ def _scope_attendance_record_queryset(user, queryset):
     offices = organizational_offices(user)
     if offices is None:
         return queryset.none()
-    queryset = queryset.filter(schedule__shift__office__in=offices)
-    if is_executive_institution_user(user):
-        return queryset
-    if is_employee_group_user(user):
+    schedules = EmployeeSchedule.objects.filter(shift__office__in=offices)
+    if is_employee_group_user(user) and not is_executive_institution_user(user):
         assignment = resolve_employee_assignment(user)
         if assignment is None:
             return queryset.none()
-        return queryset.filter(
-            schedule__employee_assignment__employee=assignment.employee,
-            schedule__employee_assignment__position__office__in=offices,
+        schedules = schedules.filter(
+            employee_assignment__employee=assignment.employee,
+            employee_assignment__position__office__in=offices,
         )
-    return queryset.filter(schedule__employee_assignment__in=scope_assignments(
-        user, EmployeeAssignment.objects.all()
-    ))
+    elif not is_executive_institution_user(user):
+        schedules = schedules.filter(employee_assignment__in=scope_assignments(
+            user, EmployeeAssignment.objects.all()
+        ))
+    key = "pk__in" if queryset.model is EmployeeSchedule else "schedule_id__in"
+    return queryset.filter(**{key: schedules.order_by().values("pk")})
+
+
+def _holiday_schedules(user, filters):
+    """Recordless holidays within the exact attendance reporting scope."""
+    schedules = _scope_attendance_record_queryset(user, EmployeeSchedule.objects.all())
+    if filters.get("status") not in (None, "", "holiday") or filters.get("incomplete") == "True":
+        return schedules.none()
+    schedules = schedules.filter(
+        holiday_exists(), Q(status=EmployeeSchedule.Status.SCHEDULED) | EmployeeSchedule.holiday_cancellation(),
+        attendance_record__isnull=True,
+    )
+    for field, lookup in (
+        ("office", "shift__office"), ("department", "employee_assignment__position__department"),
+        ("employee", "employee_assignment__employee"), ("start_date", "work_date__gte"),
+        ("end_date", "work_date__lte"),
+    ):
+        if filters.get(field):
+            schedules = schedules.filter(**{lookup: filters[field]})
+    return schedules.select_related("shift__office", "employee_assignment__employee")
 
 
 def _scope_diagnostic_querysets(user, failed_verifications, persistence_failures):
@@ -4426,7 +4524,10 @@ class MobileFaceAttendanceView(AttendanceAccessMixin, TemplateView):
             encryption_configured = False
             encryption_error = str(exc)
         liveness_status = get_face_liveness_status()
+        from core.permissions import resolve_employee_assignment
+
         context.update(
+            holiday_message=HOLIDAY_MESSAGE if holiday_today(resolve_employee_assignment(self.request.user)) else "",
             page_title="Mobile Face Attendance",
             mobile_device_free=True,
             engine_status=engine_status,
