@@ -10,7 +10,7 @@
     display: flex;
     flex-direction: column;
     width: 20em;
-    height: 31.74em;            /* 85.6 / 54 * 20em */
+    min-height: 31.74em;        /* 85.6 / 54 * 20em */
     margin: 0 auto;
     font-size: 13.5px;
     color: var(--eid-ink);
@@ -21,6 +21,7 @@
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
 }
+.employee-id-card, .employee-id-card * { box-sizing: border-box; }
 
 /* ---- Header: institution (top) ---- */
 .employee-id-card-header {
@@ -28,7 +29,7 @@
     display: flex;
     align-items: center;
     gap: 0.8em;
-    height: 5.6em;
+    min-height: 5.6em;
     padding: 0.8em 1em;
     color: #fff;
     background: linear-gradient(135deg, var(--eid-red) 0%, var(--eid-red-dark) 100%);
@@ -72,13 +73,12 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 1em 1.2em 0;
-    min-height: 0;
+    padding: 0.65em 1.2em 0;
 }
 .eid-photo {
     flex: 0 0 auto;
     width: 7.6em;
-    height: 9em;
+    height: 7.2em;
     overflow: hidden;
     border: 0.25em solid var(--eid-yellow);
     border-radius: 0.7em;
@@ -92,7 +92,7 @@
 .eid-photo-placeholder { font-size: 4em; color: #9aa0a6; }
 
 .eid-name {
-    margin-top: 0.7em;
+    margin-top: 0.45em;
     font-size: 1.2em;
     font-weight: 800;
     line-height: 1.15;
@@ -100,7 +100,8 @@
     overflow-wrap: anywhere;
 }
 .eid-id {
-    margin-top: 0.35em;
+    max-width: 100%;
+    margin-top: 0.25em;
     padding: 0.2em 0.9em;
     font-size: 0.78em;
     font-weight: 700;
@@ -108,15 +109,18 @@
     color: #fff;
     background: var(--eid-ink);
     border-radius: 999px;
+    text-align: center;
+    overflow-wrap: anywhere;
 }
-.eid-details { width: 100%; margin-top: 0.8em; }
+.eid-details { width: 100%; margin-top: 0.45em; }
 .eid-meta {
     display: flex;
     justify-content: space-between;
     gap: 0.8em;
-    padding: 0.28em 0;
+    padding: 0.2em 0;
     font-size: 0.72em;
-    border-bottom: 1px solid #e3e5e8;
+    line-height: 1.25;
+    border-bottom: 0.1em solid #e3e5e8;
 }
 .eid-meta:last-child { border-bottom: 0; }
 .eid-meta span {
@@ -126,14 +130,14 @@
     text-transform: uppercase;
     color: #6b7075;
 }
-.eid-meta strong { font-weight: 700; text-align: right; overflow-wrap: anywhere; }
+.eid-meta strong { min-width: 0; font-weight: 700; text-align: right; overflow-wrap: anywhere; }
 
 /* ---- Footer: QR + flag-colour stripe ---- */
 .employee-id-card-footer {
     flex: 0 0 auto;
     display: flex;
     justify-content: center;
-    padding: 0.4em 0 0.7em;
+    padding: 0.65em 0 0.7em;
     position: relative;
 }
 .eid-qr {
